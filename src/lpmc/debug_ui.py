@@ -112,7 +112,8 @@ class SafeJogUI:
         ttk.Label(
             warning,
             text=(
-                "控制器 UNITS=1，因此本窗口步幅单位为 counts。实测三轴 2000 counts/mm；"
+                "控制器 UNITS=1，因此本窗口步幅单位为 counts。实测 X/Y 为 "
+                "2000 counts/mm，Z 为 4000 counts/mm；"
                 "Z 轴曾出现的 E952.0 已正向脱离并清除，若复现，普通模式仍会拒绝。"
             ),
             foreground="#8a3200",

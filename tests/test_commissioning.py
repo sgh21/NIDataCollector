@@ -170,6 +170,28 @@ class GuardedJogTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             JogRequest(axis=0, distance=100.0, soft_limit_min=10.0, soft_limit_max=0.0)
 
+    def test_z_scale_keeps_fifty_mm_physical_position_limits(self) -> None:
+        request = JogRequest(
+            axis=2,
+            distance=200000.0,
+            speed=20000.0,
+            acceleration=200000.0,
+            deceleration=200000.0,
+            max_distance_counts=200000.0,
+            max_speed_counts_s=20000.0,
+            max_acceleration_counts_s2=200000.0,
+        )
+        self.assertEqual(request.effective_timeout_seconds, 15.0)
+        with self.assertRaisesRegex(ConfigurationError, "distance magnitude"):
+            JogRequest(
+                axis=2,
+                distance=200001.0,
+                speed=20000.0,
+                max_distance_counts=200000.0,
+                max_speed_counts_s=20000.0,
+                max_acceleration_counts_s2=200000.0,
+            )
+
     def test_explicit_software_limit_rejects_target_before_move(self) -> None:
         controller = FakeController()
         result = execute_guarded_jog(

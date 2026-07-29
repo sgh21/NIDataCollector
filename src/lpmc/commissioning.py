@@ -14,6 +14,13 @@ from .models import AxisMotionParameters, AxisState, DriveNodeState
 MAX_COMMISSIONING_DISTANCE = 100000.0
 MAX_COMMISSIONING_SPEED = 10000.0
 MAX_COMMISSIONING_ACCELERATION = 100000.0
+# Formal physical-unit callers may raise the per-request count ceilings only
+# enough to represent the confirmed 4000 counts/mm Z scale at the same physical
+# 50 mm / 5 mm/s / 50 mm/s² limits. Raw commissioning callers retain the older
+# defaults above.
+MAX_ABSOLUTE_DISTANCE_COUNTS = 200000.0
+MAX_ABSOLUTE_SPEED_COUNTS_S = 20000.0
+MAX_ABSOLUTE_ACCELERATION_COUNTS_S2 = 200000.0
 MAX_COMMISSIONING_TORQUE_PER_MILLE = 1000
 MAX_COMMISSIONING_HOLD_SECONDS = 30.0
 MAX_COMMISSIONING_TIMEOUT_SECONDS = 300.0
@@ -43,35 +50,50 @@ class JogRequest:
     soft_limit_max: float | None = None
     target_position: float | None = None
     allow_e952_positive_escape: bool = False
+    max_distance_counts: float = MAX_COMMISSIONING_DISTANCE
+    max_speed_counts_s: float = MAX_COMMISSIONING_SPEED
+    max_acceleration_counts_s2: float = MAX_COMMISSIONING_ACCELERATION
 
     def __post_init__(self) -> None:
         if self.axis not in (0, 1, 2):
             raise ConfigurationError("Commissioning axis must be 0, 1, or 2")
+        for name, value, maximum in (
+            ("max_distance_counts", self.max_distance_counts, MAX_ABSOLUTE_DISTANCE_COUNTS),
+            ("max_speed_counts_s", self.max_speed_counts_s, MAX_ABSOLUTE_SPEED_COUNTS_S),
+            (
+                "max_acceleration_counts_s2",
+                self.max_acceleration_counts_s2,
+                MAX_ABSOLUTE_ACCELERATION_COUNTS_S2,
+            ),
+        ):
+            if not math.isfinite(value) or not 1.0 <= value <= maximum:
+                raise ConfigurationError(f"{name} must be finite and in [1, {maximum:g}]")
         if (self.distance is None) == (self.target_position is None):
             raise ConfigurationError(
                 "Provide exactly one of relative distance or absolute target position"
             )
         if self.distance is not None:
             if not math.isfinite(self.distance) or not (
-                0 < abs(self.distance) <= MAX_COMMISSIONING_DISTANCE
+                0 < abs(self.distance) <= self.max_distance_counts
             ):
                 raise ConfigurationError(
                     "Commissioning distance magnitude must be in "
-                    f"(0, {MAX_COMMISSIONING_DISTANCE:g}]"
+                    f"(0, {self.max_distance_counts:g}]"
                 )
         elif self.target_position is None or not math.isfinite(self.target_position):
             raise ConfigurationError("Absolute target position must be finite")
-        if not math.isfinite(self.speed) or not 0 < self.speed <= MAX_COMMISSIONING_SPEED:
+        if not math.isfinite(self.speed) or not 0 < self.speed <= self.max_speed_counts_s:
             raise ConfigurationError(
-                f"Commissioning speed must be in (0, {MAX_COMMISSIONING_SPEED:g}]"
+                f"Commissioning speed must be in (0, {self.max_speed_counts_s:g}]"
             )
         for name, value in (
             ("acceleration", self.acceleration),
             ("deceleration", self.deceleration),
         ):
-            if not math.isfinite(value) or not 0 < value <= MAX_COMMISSIONING_ACCELERATION:
+            if not math.isfinite(value) or not 0 < value <= self.max_acceleration_counts_s2:
                 raise ConfigurationError(
-                    f"Commissioning {name} must be in (0, {MAX_COMMISSIONING_ACCELERATION:g}]"
+                    f"Commissioning {name} must be in "
+                    f"(0, {self.max_acceleration_counts_s2:g}]"
                 )
         if not 1 <= self.torque_limit_per_mille <= MAX_COMMISSIONING_TORQUE_PER_MILLE:
             raise ConfigurationError(
@@ -154,9 +176,12 @@ class JogRequest:
 
     def timeout_for_distance(self, distance: float) -> float:
         movement = float(distance)
-        if not math.isfinite(movement) or not 0 < abs(movement) <= MAX_COMMISSIONING_DISTANCE:
+        if not math.isfinite(movement) or not (
+            0 < abs(movement) <= self.max_distance_counts
+        ):
             raise ConfigurationError(
-                f"Commissioning distance magnitude must be in (0, {MAX_COMMISSIONING_DISTANCE:g}]"
+                f"Commissioning distance magnitude must be in "
+                f"(0, {self.max_distance_counts:g}]"
             )
         minimum_timeout = abs(movement) / self.speed + 2.0
         timeout = (

@@ -70,6 +70,15 @@ class TorqueDefaults:
 
 
 @dataclass(frozen=True, slots=True)
+class PositionLimits:
+    """Physical hard limits shared by the formal UI and physical-unit example."""
+
+    max_step_mm: float
+    max_speed_mm_per_second: float
+    max_acceleration_mm_per_second2: float
+
+
+@dataclass(frozen=True, slots=True)
 class MachineConfig:
     ip: str
     axes: tuple[int, ...]
@@ -77,6 +86,7 @@ class MachineConfig:
     poll_interval_ms: int
     axis_config: dict[int, AxisConfig]
     ethercat: EtherCATConfig
+    position_limits: PositionLimits
     torque_defaults: TorqueDefaults
 
     @classmethod
@@ -92,6 +102,7 @@ class MachineConfig:
         )
         axis_sections = raw.get("axes", {})
         ethercat_values = raw.get("ethercat", {})
+        position_limit_values = raw.get("position_limits", {})
         torque_default_values = raw.get("torque_defaults", {})
         configs: dict[int, AxisConfig] = {}
         for axis in axes:
@@ -137,6 +148,15 @@ class MachineConfig:
                     ethercat_values.get("operational_timeout_seconds", 5.0)
                 ),
                 poll_interval_seconds=float(ethercat_values.get("poll_interval_seconds", 0.1)),
+            ),
+            position_limits=PositionLimits(
+                max_step_mm=float(position_limit_values.get("max_step_mm", 50.0)),
+                max_speed_mm_per_second=float(
+                    position_limit_values.get("max_speed_mm_per_second", 5.0)
+                ),
+                max_acceleration_mm_per_second2=float(
+                    position_limit_values.get("max_acceleration_mm_per_second2", 50.0)
+                ),
             ),
             torque_defaults=TorqueDefaults(
                 target_percent=float(torque_default_values.get("target_percent", 20.0)),
@@ -188,6 +208,24 @@ class MachineConfig:
             raise ConfigurationError("ethercat timeouts must be positive")
         if not 0.01 <= bus.poll_interval_seconds <= 1.0:
             raise ConfigurationError("ethercat.poll_interval_seconds must be in [0.01, 1.0]")
+        position = self.position_limits
+        position_values = (
+            position.max_step_mm,
+            position.max_speed_mm_per_second,
+            position.max_acceleration_mm_per_second2,
+        )
+        if not all(math.isfinite(value) for value in position_values):
+            raise ConfigurationError("position_limits values must be finite")
+        if not 0.001 <= position.max_step_mm <= 50.0:
+            raise ConfigurationError("position_limits.max_step_mm must be in [0.001, 50]")
+        if not 0.001 <= position.max_speed_mm_per_second <= 5.0:
+            raise ConfigurationError(
+                "position_limits.max_speed_mm_per_second must be in [0.001, 5]"
+            )
+        if not 0.001 <= position.max_acceleration_mm_per_second2 <= 50.0:
+            raise ConfigurationError(
+                "position_limits.max_acceleration_mm_per_second2 must be in [0.001, 50]"
+            )
         torque = self.torque_defaults
         torque_values = (
             torque.target_percent,

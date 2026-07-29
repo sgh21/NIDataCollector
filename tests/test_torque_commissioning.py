@@ -257,6 +257,26 @@ class TorqueCommissioningTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigurationError, "max_feedback_speed_counts_s"):
             request(max_feedback_speed_counts_s=40001.0)
 
+    def test_z_scale_uses_same_physical_torque_guards(self) -> None:
+        configured = request(
+            axis=2,
+            allow_vertical_axis=True,
+            max_displacement_counts=200000.0,
+            max_feedback_speed_counts_s=80000.0,
+            displacement_hard_limit_counts=200000.0,
+            feedback_speed_hard_limit_counts_s=80000.0,
+        )
+        self.assertEqual(configured.motor_speed_limit_rpm, 480.0)
+        self.assertEqual(configured.internal_speed_limit_rpm, 480)
+        self.assertEqual(configured.max_profile_velocity_raw, 8388608)
+        with self.assertRaisesRegex(ConfigurationError, "max_feedback_speed_counts_s"):
+            request(
+                axis=2,
+                allow_vertical_axis=True,
+                max_feedback_speed_counts_s=80001.0,
+                feedback_speed_hard_limit_counts_s=80000.0,
+            )
+
     def test_constant_torque_defaults_use_confirmed_values(self) -> None:
         configured = TorqueTestRequest(
             axis=0,

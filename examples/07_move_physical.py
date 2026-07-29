@@ -63,6 +63,15 @@ def main() -> None:
                 hold_seconds=0.0,
                 soft_limit_min=low,
                 soft_limit_max=high,
+                max_distance_counts=mm_to_counts(
+                    config.position_limits.max_step_mm, cpm
+                ),
+                max_speed_counts_s=mm_to_counts(
+                    config.position_limits.max_speed_mm_per_second, cpm
+                ),
+                max_acceleration_counts_s2=mm_to_counts(
+                    config.position_limits.max_acceleration_mm_per_second2, cpm
+                ),
                 **request_position,
             ),
         )

@@ -9,6 +9,14 @@ from .commissioning import (
     force_safe_stop,
 )
 from .controller import ZMotionController
+from .coordinates import (
+    AxisCoordinate,
+    CoordinateCheckpoint,
+    CoordinateCheckpointStore,
+    capture_stable_coordinates,
+    checkpoint_compatibility_errors,
+    checkpoint_matches_states,
+)
 from .ethercat import ensure_ethercat_ready
 from .errors import ConfigurationError, SafetyError, ZMotionApiError, ZMotionError
 from .models import (
@@ -45,12 +53,15 @@ from .torque_commissioning import (
 __all__ = [
     "AccelerationEstimator",
     "AxisKinematics",
+    "AxisCoordinate",
     "AxisMotionParameters",
     "AxisState",
     "AxisType",
     "BusNodeState",
     "BusState",
     "ConfigurationError",
+    "CoordinateCheckpoint",
+    "CoordinateCheckpointStore",
     "ControllerInfo",
     "DriveNodeState",
     "EtherCATInitializationReport",
@@ -78,6 +89,9 @@ __all__ = [
     "ZMotionError",
     "execute_guarded_jog",
     "execute_guarded_torque",
+    "capture_stable_coordinates",
+    "checkpoint_compatibility_errors",
+    "checkpoint_matches_states",
     "ensure_ethercat_ready",
     "force_safe_stop",
 ]

@@ -19,7 +19,7 @@ class TelemetryPlotTests(unittest.TestCase):
         self.plots = TelemetryPlots(
             self.root,
             {0: "X", 1: "Y", 2: "Z"},
-            {0: 2000.0, 1: 2000.0, 2: 2000.0},
+            {0: 2000.0, 1: 2000.0, 2: 4000.0},
         )
 
     def tearDown(self) -> None:
@@ -50,6 +50,15 @@ class TelemetryPlotTests(unittest.TestCase):
 
         self.assertEqual(self.plots.plots["position"].samples[0][-1][1], 0.3)
         self.assertNotIn("displacement", self.plots.plots)
+
+        self.plots.add_frame(
+            TorqueFrame(
+                time.monotonic() + 2.0,
+                {},
+                {2: AxisKinematics(2, feedback_position=4000.0, feedback_speed=0.0)},
+            )
+        )
+        self.assertEqual(self.plots.plots["position"].samples[2][-1][1], 1.0)
 
     def test_speed_plot_uses_mpos_estimate_instead_of_raw_mspeed(self) -> None:
         timestamp = time.monotonic() + 1.0

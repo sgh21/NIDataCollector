@@ -29,13 +29,21 @@ class MachineConfigTests(unittest.TestCase):
         self.assertEqual(config.torque_defaults.hold_seconds, 8.0)
         self.assertEqual(config.torque_defaults.max_displacement_mm, 5.0)
         self.assertEqual(config.torque_defaults.max_speed_mm_per_second, 20.0)
+        self.assertEqual(config.position_limits.max_step_mm, 50.0)
+        self.assertEqual(config.position_limits.max_speed_mm_per_second, 5.0)
+        self.assertEqual(config.position_limits.max_acceleration_mm_per_second2, 50.0)
         self.assertEqual(config.axes, (0, 1, 2))
         expected = {
-            0: ("X", "X+", "0 - X / X+"),
-            1: ("Y", "Y+", "1 - Y / Y+"),
-            2: ("Z", "Z+", "2 - Z / Z+"),
+            0: ("X", "X+", "0 - X / X+", 2000.0),
+            1: ("Y", "Y+", "1 - Y / Y+", 2000.0),
+            2: ("Z", "Z+", "2 - Z / Z+", 4000.0),
         }
-        for axis, (name, positive_direction, selector_label) in expected.items():
+        for axis, (
+            name,
+            positive_direction,
+            selector_label,
+            counts_per_mm,
+        ) in expected.items():
             axis_config = config.axis_config[axis]
             self.assertTrue(axis_config.mapping_confirmed)
             self.assertEqual(axis_config.name, name)
@@ -44,7 +52,7 @@ class MachineConfigTests(unittest.TestCase):
             self.assertEqual(axis_config.direction_label(1), positive_direction)
             self.assertEqual(axis_config.direction_label(-1), f"{name}-")
             self.assertEqual(axis_config.rated_torque_nm, 1.27)
-            self.assertEqual(axis_config.counts_per_mm, 2000.0)
+            self.assertEqual(axis_config.counts_per_mm, counts_per_mm)
             self.assertEqual(axis_config.command_counts_per_motor_revolution, 10000.0)
             self.assertEqual(axis_config.units, 1.0)
 

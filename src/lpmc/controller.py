@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import threading
 from pathlib import Path
 from types import TracebackType
@@ -290,6 +291,103 @@ class ZMotionController:
                 )
                 for axis in normalized_axes
             }
+
+    def set_axes_coordinates(
+        self,
+        coordinates: dict[int, tuple[float, float]],
+        *,
+        verify_tolerance_counts: float = 2.0,
+    ) -> None:
+        """Set DPOS/MPOS offsets without movement while all target axes are safely idle.
+
+        ``coordinates`` maps each axis to ``(dpos, mpos)``. The operation snapshots
+        every target axis and attempts rollback if any write or readback fails.
+        """
+
+        if not coordinates:
+            raise ConfigurationError("At least one axis coordinate is required")
+        normalized: dict[int, tuple[float, float]] = {}
+        for raw_axis, raw_values in coordinates.items():
+            axis = self._axis(raw_axis)
+            if axis in normalized:
+                raise ConfigurationError(f"Axis {axis} is specified more than once")
+            try:
+                dpos, mpos = (float(raw_values[0]), float(raw_values[1]))
+            except (IndexError, TypeError, ValueError) as exc:
+                raise ConfigurationError(
+                    f"Axis {axis} coordinate must contain finite DPOS and MPOS values"
+                ) from exc
+            if not math.isfinite(dpos) or not math.isfinite(mpos):
+                raise ConfigurationError(
+                    f"Axis {axis} coordinate must contain finite DPOS and MPOS values"
+                )
+            normalized[axis] = (dpos, mpos)
+        tolerance = float(verify_tolerance_counts)
+        if not math.isfinite(tolerance) or tolerance < 0:
+            raise ConfigurationError(
+                "Coordinate readback tolerance must be non-negative and finite"
+            )
+
+        with self._lock:
+            native, handle = self._connection()
+            if bool(round(native.get_parameter(handle, "WDOG", 0))):
+                raise SafetyError("Cannot change coordinates while WDOG is enabled")
+            original: dict[int, tuple[float, float]] = {}
+            for axis in sorted(normalized):
+                self._require_disabled(native, handle, axis)
+                if not native.get_int("ZAux_Direct_GetIfIdle", handle, axis):
+                    raise SafetyError(f"Axis {axis} must be idle before changing coordinates")
+                axis_status = native.get_int("ZAux_Direct_GetAxisStatus", handle, axis)
+                if axis_status:
+                    raise SafetyError(
+                        f"Axis {axis} AXISSTATUS must be zero before changing coordinates; "
+                        f"got 0x{axis_status:X}"
+                    )
+                axis_type = native.get_int("ZAux_Direct_GetAtype", handle, axis)
+                if axis_type != int(AxisType.ETHERCAT_CSP):
+                    raise SafetyError(
+                        f"Axis {axis} must be in CSP mode before changing coordinates; "
+                        f"got ATYPE={axis_type}"
+                    )
+                original[axis] = (
+                    native.get_float("ZAux_Direct_GetDpos", handle, axis),
+                    native.get_float("ZAux_Direct_GetMpos", handle, axis),
+                )
+
+            try:
+                for axis, (dpos, mpos) in sorted(normalized.items()):
+                    native.set_float("ZAux_Direct_SetDpos", handle, axis, dpos)
+                    native.set_float("ZAux_Direct_SetMpos", handle, axis, mpos)
+                for axis, (expected_dpos, expected_mpos) in sorted(normalized.items()):
+                    actual_dpos = native.get_float("ZAux_Direct_GetDpos", handle, axis)
+                    actual_mpos = native.get_float("ZAux_Direct_GetMpos", handle, axis)
+                    if (
+                        abs(actual_dpos - expected_dpos) > tolerance
+                        or abs(actual_mpos - expected_mpos) > tolerance
+                    ):
+                        raise SafetyError(
+                            f"Axis {axis} coordinate readback mismatch: "
+                            f"DPOS {actual_dpos:g}/{expected_dpos:g}, "
+                            f"MPOS {actual_mpos:g}/{expected_mpos:g}"
+                        )
+            except BaseException as exc:
+                rollback_errors: list[str] = []
+                for axis, (dpos, mpos) in sorted(original.items()):
+                    try:
+                        native.set_float("ZAux_Direct_SetDpos", handle, axis, dpos)
+                        native.set_float("ZAux_Direct_SetMpos", handle, axis, mpos)
+                    except BaseException as rollback_exc:
+                        rollback_errors.append(
+                            f"axis {axis}: {type(rollback_exc).__name__}: {rollback_exc}"
+                        )
+                detail = (
+                    ""
+                    if not rollback_errors
+                    else "; rollback failed: " + "; ".join(rollback_errors)
+                )
+                raise SafetyError(
+                    f"Coordinate update failed: {type(exc).__name__}: {exc}{detail}"
+                ) from exc
 
     def master_enabled(self) -> bool:
         """Return the controller-wide WDOG/master-enable state."""

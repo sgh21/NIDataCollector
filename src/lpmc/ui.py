@@ -11,6 +11,14 @@ from tkinter import messagebox, ttk
 from .commissioning import GuardedJogResult, GuardedJogTask, JogRequest, force_safe_stop
 from .config import AxisConfig, MachineConfig
 from .controller import ZMotionController
+from .coordinates import (
+    PHASE_STABLE,
+    CoordinateCheckpoint,
+    CoordinateCheckpointStore,
+    capture_stable_coordinates,
+    checkpoint_compatibility_errors,
+    checkpoint_matches_states,
+)
 from .conversion import (
     counts_to_mm,
     mm_to_counts,
@@ -23,7 +31,7 @@ from .conversion import (
 )
 from .errors import SafetyError, ZMotionError
 from .ethercat import ensure_ethercat_ready
-from .models import AxisState
+from .models import AxisState, ControllerInfo
 from .realtime import TorqueFrame, TorqueSampler, symmetric_plot_scale
 from .torque_commissioning import TorqueTestRequest, TorqueTestResult, TorqueTestTask
 from .ui_units import convert_linear_texts, convert_torque_text
@@ -31,10 +39,13 @@ from .ui_units import convert_linear_texts, convert_torque_text
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "config" / "machine.toml"
+COORDINATE_STATE_PATH = ROOT / "backups" / "runtime" / "coordinate_state.json"
 PLOT_SAMPLE_SECONDS = 0.02
 PLOT_RENDER_MS = 33
 PLOT_HISTORY_SECONDS = 10.0
 AXIS_COLOURS = {0: "#2492ff", 1: "#ff9f1c", 2: "#21c55d"}
+COORDINATE_CHECKPOINT_INTERVAL_SECONDS = 1.0
+COORDINATE_TOLERANCE_COUNTS = 2.0
 
 
 class SignalPlot(tk.Canvas):
@@ -258,6 +269,17 @@ class MotionControlUI:
         self.root = root
         self.config = MachineConfig.load(CONFIG_PATH)
         self.controller = ZMotionController()
+        self.coordinate_store = CoordinateCheckpointStore(COORDINATE_STATE_PATH)
+        self.coordinate_checkpoint: CoordinateCheckpoint | None = None
+        self.controller_info: ControllerInfo | None = None
+        self.coordinate_session_ready = False
+        self._latest_axis_states: dict[int, AxisState] = {}
+        self._next_coordinate_checkpoint = 0.0
+        self._coordinate_load_error = ""
+        try:
+            self.coordinate_checkpoint = self.coordinate_store.load()
+        except Exception as exc:
+            self._coordinate_load_error = str(exc)
         self.sampler: TorqueSampler | None = None
         self.jog_task: GuardedJogTask | None = None
         self.torque_task: TorqueTestTask | None = None
@@ -283,6 +305,7 @@ class MotionControlUI:
         self.position_unit = tk.StringVar(value="mm")
         self.position_armed = tk.BooleanVar(value=False)
         self.position_coordinates_confirmed = tk.BooleanVar(value=False)
+        self.coordinate_restore_confirmed = tk.BooleanVar(value=False)
         self.position_value = tk.StringVar(value="0.5")
         self.position_speed = tk.StringVar(value="1.0")
         self.position_acceleration = tk.StringVar(value="10.0")
@@ -298,6 +321,17 @@ class MotionControlUI:
         self.position_deceleration_label = tk.StringVar()
         self.position_min_label = tk.StringVar()
         self.position_max_label = tk.StringVar()
+        self.coordinate_status = tk.StringVar(
+            value=(
+                "坐标检查点读取失败：" + self._coordinate_load_error
+                if self._coordinate_load_error
+                else (
+                    "已读取本机坐标检查点，连接控制器后核对"
+                    if self.coordinate_checkpoint is not None
+                    else "尚无坐标检查点；首次安全连接后建立"
+                )
+            )
+        )
 
         self.torque_axis = tk.StringVar(value=initial_axis)
         self.torque_direction = tk.StringVar(value="+")
@@ -511,11 +545,57 @@ class MotionControlUI:
             text=(
                 "相对模式不使用绝对软边界；绝对模式的目标和边界基于控制器 DPOS，"
                 "不是硬限位或机械零点。任务会在预检时读取最新 DPOS，再计算实际位移。"
-                "单次位移仍受 100000 counts（50 mm）保护。"
+                "正式位置任务的物理硬上限为单次 50 mm、速度 5 mm/s、加减速度 "
+                "50 mm/s²；按各轴比例换算后 X/Y 为 100000 counts，Z 为 200000 counts。"
             ),
             foreground="#805000",
             wraplength=700,
         ).grid(row=9, column=0, columnspan=4, sticky=tk.W, pady=(8, 0))
+
+        coordinates = ttk.LabelFrame(tab, text="工作原点与掉电坐标恢复", padding=7)
+        coordinates.grid(
+            row=10, column=0, columnspan=4, sticky=tk.EW, pady=(10, 0)
+        )
+        ttk.Label(
+            coordinates,
+            textvariable=self.coordinate_status,
+            foreground="#305a8d",
+            wraplength=680,
+        ).grid(row=0, column=0, columnspan=4, sticky=tk.W, pady=(0, 5))
+        self.coordinate_set_origin_button = ttk.Button(
+            coordinates,
+            text="设当前位置为三轴工作原点",
+            command=self._set_work_origin,
+        )
+        self.coordinate_set_origin_button.grid(row=1, column=0, padx=4, sticky=tk.W)
+        self.coordinate_restore_button = ttk.Button(
+            coordinates,
+            text="恢复掉电前坐标（不运动）",
+            command=self._restore_checkpoint_coordinates,
+        )
+        self.coordinate_restore_button.grid(row=1, column=1, padx=4, sticky=tk.W)
+        self.coordinate_return_button = ttk.Button(
+            coordinates,
+            text="所选轴回工作原点",
+            command=self._return_selected_axis_to_origin,
+        )
+        self.coordinate_return_button.grid(row=1, column=2, padx=4, sticky=tk.W)
+        ttk.Checkbutton(
+            coordinates,
+            text="恢复确认：掉电后机构未滑动/下坠，保存坐标仍代表当前物理位置",
+            variable=self.coordinate_restore_confirmed,
+            command=self._update_task_controls,
+        ).grid(row=2, column=0, columnspan=4, sticky=tk.W, pady=(6, 0))
+        ttk.Label(
+            coordinates,
+            text=(
+                "设原点和恢复坐标只修改 DPOS/MPOS，不会驱动电机。突然掉电发生在运动中时，"
+                "检查点保持“运动中”并禁止恢复；必须重新回零或人工确认后重新设原点。"
+                "三轴回原点请逐轴执行，以便人工选择安全顺序。"
+            ),
+            foreground="#805000",
+            wraplength=700,
+        ).grid(row=3, column=0, columnspan=4, sticky=tk.W, pady=(6, 0))
 
     def _build_torque_tab(self, tab: ttk.Frame, axis_values: list[str]) -> None:
         axis = self._add_field(tab, 0, "轴", self.torque_axis, tuple(axis_values))
@@ -791,6 +871,475 @@ class MotionControlUI:
         except Exception:
             self.torque_preview.set("请输入有效目标力矩和最大速度")
 
+    def _initialize_coordinate_session(self, info: ControllerInfo) -> None:
+        self.controller_info = info
+        self.coordinate_session_ready = False
+        self.coordinate_restore_confirmed.set(False)
+        try:
+            checkpoint = self.coordinate_store.load()
+        except Exception as exc:
+            self.coordinate_checkpoint = None
+            self.coordinate_status.set(
+                "坐标检查点损坏，已禁止恢复；可在确认当前位置后重新设工作原点："
+                + str(exc)
+            )
+            self._log("坐标检查点读取失败：" + str(exc))
+            self._update_task_controls()
+            return
+
+        self.coordinate_checkpoint = checkpoint
+        if checkpoint is None:
+            try:
+                states, drive_positions = capture_stable_coordinates(
+                    self.controller,
+                    self.config.axes,
+                    tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+                )
+                checkpoint = self.coordinate_store.save_stable(
+                    controller_info=info,
+                    states=states,
+                    axis_configs=self.config.axis_config,
+                    drive_actual_positions=drive_positions,
+                    origin_defined=False,
+                    reason="first safe connection",
+                )
+            except Exception as exc:
+                self.coordinate_status.set("首次坐标检查点建立失败：" + str(exc))
+                self._log("首次坐标检查点建立失败：" + str(exc))
+                self._update_task_controls()
+                return
+            self.coordinate_checkpoint = checkpoint
+            self.coordinate_session_ready = True
+            self._latest_axis_states.update({state.axis: state for state in states})
+            self.coordinate_status.set(
+                "已建立首次稳定坐标检查点；尚未定义工作原点"
+            )
+            self._log("已建立首次稳定坐标检查点（未定义工作原点）")
+            self._update_task_controls()
+            return
+
+        errors = checkpoint_compatibility_errors(
+            checkpoint, info, self.config.axis_config
+        )
+        if errors:
+            self.coordinate_status.set(
+                "坐标检查点与当前控制器/轴比例不兼容，禁止恢复：" + "；".join(errors)
+            )
+            self._log("坐标检查点兼容性检查失败：" + "；".join(errors))
+            self._update_task_controls()
+            return
+        if checkpoint.phase != PHASE_STABLE:
+            self.coordinate_status.set(
+                "上次记录停留在“运动中”，可能在运动时断电；禁止恢复旧坐标，"
+                "必须重新回零或人工确认后重新设工作原点"
+            )
+            self._log("坐标恢复被拒绝：上次检查点为运动中")
+            self._update_task_controls()
+            return
+
+        try:
+            states, _drive_positions = capture_stable_coordinates(
+                self.controller,
+                self.config.axes,
+                tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+            )
+        except Exception as exc:
+            self.coordinate_status.set("当前三轴不满足坐标核对条件：" + str(exc))
+            self._log("当前坐标核对失败：" + str(exc))
+            self._update_task_controls()
+            return
+        self._latest_axis_states.update({state.axis: state for state in states})
+        if checkpoint_matches_states(
+            checkpoint, states, tolerance_counts=COORDINATE_TOLERANCE_COUNTS
+        ):
+            self.coordinate_session_ready = True
+            origin_text = "工作原点已定义" if checkpoint.origin_defined else "尚未定义工作原点"
+            self.coordinate_status.set(
+                f"当前坐标与可信检查点一致（序号 {checkpoint.sequence}，{origin_text}）"
+            )
+            self._log("当前坐标与本机可信检查点一致")
+        else:
+            self.coordinate_status.set(
+                f"检测到可信掉电前检查点（序号 {checkpoint.sequence}），但控制器当前"
+                " DPOS/MPOS 不一致；确认机构掉电后没有滑动，再执行“恢复掉电前坐标”"
+            )
+            self._log("控制器坐标与掉电前检查点不同，等待人工确认恢复")
+        self._update_task_controls()
+
+    def _save_stable_coordinate_checkpoint(
+        self,
+        reason: str,
+        *,
+        origin_defined: bool | None = None,
+        allow_unready: bool = False,
+    ) -> CoordinateCheckpoint:
+        if not self.controller.connected or self.controller_info is None:
+            raise SafetyError("控制器未连接，不能保存坐标检查点")
+        if not self.coordinate_session_ready and not allow_unready:
+            raise SafetyError("当前坐标会话尚未确认，不能覆盖已有检查点")
+        states, drive_positions = capture_stable_coordinates(
+            self.controller,
+            self.config.axes,
+            tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+        )
+        if (
+            self.coordinate_checkpoint is not None
+            and self.coordinate_checkpoint.phase == PHASE_STABLE
+            and not checkpoint_matches_states(
+                self.coordinate_checkpoint,
+                states,
+                tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+            )
+        ):
+            self.coordinate_checkpoint = self.coordinate_store.mark_motion_started(
+                "coordinate change detected before stable save: " + reason
+            )
+        if origin_defined is None:
+            origin_defined = bool(
+                self.coordinate_checkpoint is not None
+                and self.coordinate_checkpoint.origin_defined
+            )
+        checkpoint = self.coordinate_store.save_stable(
+            controller_info=self.controller_info,
+            states=states,
+            axis_configs=self.config.axis_config,
+            drive_actual_positions=drive_positions,
+            origin_defined=origin_defined,
+            reason=reason,
+        )
+        self.coordinate_checkpoint = checkpoint
+        self.coordinate_session_ready = True
+        self._latest_axis_states.update({state.axis: state for state in states})
+        origin_text = "工作原点已定义" if checkpoint.origin_defined else "未定义工作原点"
+        self.coordinate_status.set(
+            f"可信坐标已保存：序号 {checkpoint.sequence}，{origin_text}，原因：{reason}"
+        )
+        return checkpoint
+
+    def _mark_coordinate_motion_started(self, reason: str) -> None:
+        if not self.coordinate_session_ready:
+            raise SafetyError(
+                "当前坐标尚未确认。请先恢复掉电前坐标或重新设工作原点，再启动运动"
+            )
+        checkpoint = self.coordinate_checkpoint
+        if checkpoint is None or checkpoint.phase != PHASE_STABLE:
+            raise SafetyError("没有可用的稳定坐标检查点，拒绝启动运动")
+        checkpoint = self.coordinate_store.mark_motion_started(reason)
+        self.coordinate_checkpoint = checkpoint
+        self.coordinate_status.set(
+            f"运动事务已标记：序号 {checkpoint.sequence}；若此时掉电将禁止自动恢复"
+        )
+
+    def _recover_stable_checkpoint_after_task(self, reason: str) -> None:
+        if not self.controller.connected or not self.coordinate_session_ready:
+            return
+        try:
+            checkpoint = self._save_stable_coordinate_checkpoint(reason)
+        except Exception as exc:
+            self.coordinate_status.set(
+                "任务结束后未能建立稳定检查点；保留“运动中”标记并禁止掉电恢复："
+                + str(exc)
+            )
+            self._log("坐标检查点保持为运动中：" + str(exc))
+        else:
+            self._log(f"已保存稳定坐标检查点 #{checkpoint.sequence}：{reason}")
+
+    def _launch_jog_task(
+        self,
+        request: JogRequest,
+        *,
+        operation_text: str,
+        log_text: str,
+        checkpoint_reason: str,
+    ) -> None:
+        self._mark_coordinate_motion_started(checkpoint_reason)
+        try:
+            self.jog_task = GuardedJogTask(
+                self.controller,
+                request,
+                on_sample=lambda sample: self.events.put(("jog_sample", sample)),
+                on_finished=lambda result: self.events.put(("jog_finished", result)),
+            )
+            self._update_task_controls()
+            self.jog_task.start()
+        except Exception:
+            self.jog_task = None
+            self._recover_stable_checkpoint_after_task("position task failed to start")
+            self._update_task_controls()
+            raise
+        self.operation_status.set(operation_text)
+        self._log(log_text)
+
+    def _set_work_origin(self) -> None:
+        if not self._require_position_unlock() or not self._require_idle_tasks():
+            return
+        try:
+            self._require_connected()
+            states, _drive_positions = capture_stable_coordinates(
+                self.controller,
+                self.config.axes,
+                tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+            )
+            lines = []
+            for state in states:
+                config = self.config.axis_config[state.axis]
+                lines.append(
+                    f"{config.name}: DPOS {state.command_position:g} counts / "
+                    f"{counts_to_mm(state.command_position, self._counts_per_mm(config)):g} mm，"
+                    f"MPOS {state.feedback_position:g} counts"
+                )
+            confirmed = messagebox.askyesno(
+                "确认设置三轴工作原点",
+                "将把当前稳定位置定义为 X/Y/Z 的工作坐标 0。\n"
+                "该操作只修改 DPOS/MPOS，不会使电机运动。\n\n"
+                + "\n".join(lines)
+                + "\n\n确认机械位置正确且三轴均可作为工作原点后继续。",
+                icon=messagebox.WARNING,
+                parent=self.root,
+            )
+            if not confirmed:
+                self._log("用户取消设置工作原点")
+                return
+            original_coordinates = {
+                state.axis: (
+                    state.command_position,
+                    state.feedback_position,
+                )
+                for state in states
+            }
+            coordinates_changed = False
+            try:
+                self.controller.set_axes_coordinates(
+                    {axis: (0.0, 0.0) for axis in self.config.axes},
+                    verify_tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+                )
+                coordinates_changed = True
+                time.sleep(0.1)
+                zero_states, _zero_drive_positions = capture_stable_coordinates(
+                    self.controller,
+                    self.config.axes,
+                    tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+                )
+                if any(
+                    abs(state.command_position) > COORDINATE_TOLERANCE_COUNTS
+                    or abs(state.feedback_position) > COORDINATE_TOLERANCE_COUNTS
+                    for state in zero_states
+                ):
+                    raise SafetyError("工作原点写入后 DPOS/MPOS 没有稳定在零点")
+                checkpoint = self._save_stable_coordinate_checkpoint(
+                    "operator set three-axis work origin",
+                    origin_defined=True,
+                    allow_unready=True,
+                )
+            except Exception as exc:
+                if coordinates_changed:
+                    try:
+                        self.controller.set_axes_coordinates(
+                            original_coordinates,
+                            verify_tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+                        )
+                    except Exception as rollback_exc:
+                        raise SafetyError(
+                            f"设置原点失败：{exc}；原坐标回滚也失败：{rollback_exc}"
+                        ) from exc
+                raise
+            self.coordinate_restore_confirmed.set(False)
+            self._log(f"三轴工作原点已设置并持久化，检查点 #{checkpoint.sequence}")
+            self.operation_status.set("三轴工作原点已设置（未运动）")
+            self._refresh_axes(False)
+            self._update_task_controls()
+        except Exception as exc:
+            self._report_error("设置工作原点失败", exc)
+
+    def _restore_checkpoint_coordinates(self) -> None:
+        if not self._require_position_unlock() or not self._require_idle_tasks():
+            return
+        try:
+            self._require_connected()
+            if not self.coordinate_restore_confirmed.get():
+                raise SafetyError("必须先确认掉电后机构没有滑动或下坠")
+            checkpoint = self.coordinate_store.load()
+            if checkpoint is None or checkpoint.phase != PHASE_STABLE:
+                raise SafetyError("没有可恢复的稳定坐标检查点")
+            if self.controller_info is None:
+                raise SafetyError("缺少当前控制器身份")
+            errors = checkpoint_compatibility_errors(
+                checkpoint, self.controller_info, self.config.axis_config
+            )
+            if errors:
+                raise SafetyError("检查点不兼容：" + "；".join(errors))
+            current_states, _current_drive_positions = capture_stable_coordinates(
+                self.controller,
+                self.config.axes,
+                tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+            )
+            lines = []
+            for saved in checkpoint.axes:
+                lines.append(
+                    f"{saved.name}: DPOS {saved.command_position:g} / "
+                    f"{counts_to_mm(saved.command_position, saved.counts_per_mm):g} mm，"
+                    f"MPOS {saved.feedback_position:g}"
+                )
+            confirmed = messagebox.askyesno(
+                "确认恢复掉电前坐标",
+                "即将把下面的可信检查点写回控制器 DPOS/MPOS。\n"
+                "不会驱动电机，但错误恢复会导致后续绝对运动坐标错误。\n\n"
+                + "\n".join(lines)
+                + f"\n\n保存时间：{checkpoint.saved_at_utc}\n"
+                "仅在确认掉电后机构未发生机械位移时继续。",
+                icon=messagebox.WARNING,
+                parent=self.root,
+            )
+            if not confirmed:
+                self._log("用户取消恢复掉电前坐标")
+                return
+            original_coordinates = {
+                state.axis: (
+                    state.command_position,
+                    state.feedback_position,
+                )
+                for state in current_states
+            }
+            coordinates_changed = False
+            try:
+                self.controller.set_axes_coordinates(
+                    {
+                        saved.axis: (
+                            saved.command_position,
+                            saved.feedback_position,
+                        )
+                        for saved in checkpoint.axes
+                    },
+                    verify_tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+                )
+                coordinates_changed = True
+                time.sleep(0.1)
+                states, _drive_positions = capture_stable_coordinates(
+                    self.controller,
+                    self.config.axes,
+                    tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+                )
+                if not checkpoint_matches_states(
+                    checkpoint,
+                    states,
+                    tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+                ):
+                    raise SafetyError("恢复后的稳定 DPOS/MPOS 与检查点不一致")
+                self.coordinate_checkpoint = checkpoint
+                restored = self._save_stable_coordinate_checkpoint(
+                    "operator restored coordinates after power cycle",
+                    origin_defined=checkpoint.origin_defined,
+                    allow_unready=True,
+                )
+            except Exception as exc:
+                if coordinates_changed:
+                    try:
+                        self.controller.set_axes_coordinates(
+                            original_coordinates,
+                            verify_tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+                        )
+                    except Exception as rollback_exc:
+                        raise SafetyError(
+                            f"恢复坐标失败：{exc}；原坐标回滚也失败：{rollback_exc}"
+                        ) from exc
+                raise
+            self.coordinate_restore_confirmed.set(False)
+            self._log(f"掉电前坐标已恢复并复核，检查点 #{restored.sequence}")
+            self.operation_status.set("掉电前坐标已恢复（平台未运动）")
+            self._refresh_axes(False)
+            self._update_task_controls()
+        except Exception as exc:
+            self._report_error("恢复掉电前坐标失败", exc)
+
+    def _return_selected_axis_to_origin(self) -> None:
+        if not self._require_position_unlock() or not self._require_idle_tasks():
+            return
+        try:
+            self._require_connected()
+            checkpoint = self.coordinate_checkpoint
+            if (
+                not self.coordinate_session_ready
+                or checkpoint is None
+                or checkpoint.phase != PHASE_STABLE
+                or not checkpoint.origin_defined
+            ):
+                raise SafetyError("工作原点尚未定义，或当前坐标尚未恢复/确认")
+            axis = self._selected_axis(self.position_axis)
+            config = self.config.axis_config[axis]
+            cpm = self._counts_per_mm(config)
+            state = self.controller.read_axis(axis, config.rated_torque_nm)
+            if state.enabled or not state.idle or state.status_word:
+                raise SafetyError(
+                    f"轴 {axis} 必须禁能、空闲且 AXISSTATUS=0 才能回工作原点"
+                )
+            distance = -state.command_position
+            if abs(distance) <= COORDINATE_TOLERANCE_COUNTS:
+                self.operation_status.set(f"{config.name} 已在工作原点")
+                self._log(f"轴 {axis}/{config.name} 已在工作原点，无需运动")
+                return
+            unit = self.position_unit.get()
+            speed = self._float(self.position_speed, "速度")
+            acceleration = self._float(self.position_acceleration, "加速度")
+            deceleration = self._float(self.position_deceleration, "减速度")
+            if unit == "mm":
+                speed = mm_to_counts(speed, cpm)
+                acceleration = mm_to_counts(acceleration, cpm)
+                deceleration = mm_to_counts(deceleration, cpm)
+            limits = self.config.position_limits
+            margin = max(COORDINATE_TOLERANCE_COUNTS, abs(distance) * 0.001)
+            low = min(state.command_position, 0.0) - margin
+            high = max(state.command_position, 0.0) + margin
+            request = JogRequest(
+                axis=axis,
+                target_position=0.0,
+                speed=speed,
+                acceleration=acceleration,
+                deceleration=deceleration,
+                torque_limit_per_mille=torque_percent_to_per_mille(
+                    self._float(self.position_torque_guard_percent, "力矩保护")
+                ),
+                hold_seconds=self._float(
+                    self.position_hold_seconds, "到位保持时间"
+                ),
+                soft_limit_min=low,
+                soft_limit_max=high,
+                max_distance_counts=mm_to_counts(limits.max_step_mm, cpm),
+                max_speed_counts_s=mm_to_counts(
+                    limits.max_speed_mm_per_second, cpm
+                ),
+                max_acceleration_counts_s2=mm_to_counts(
+                    limits.max_acceleration_mm_per_second2, cpm
+                ),
+            )
+            confirmed = messagebox.askyesno(
+                "确认回工作原点",
+                f"轴：{axis} - {config.name}\n"
+                f"当前 DPOS：{state.command_position:g} counts = "
+                f"{counts_to_mm(state.command_position, cpm):g} mm\n"
+                "目标工作坐标：0\n"
+                f"实际位移：{distance:g} counts = {counts_to_mm(distance, cpm):g} mm\n"
+                f"速度：{counts_to_mm(speed, cpm):g} mm/s\n\n"
+                "确认运动路径、机械限位和人员撤离后继续。",
+                icon=messagebox.WARNING,
+                parent=self.root,
+            )
+            if not confirmed:
+                self._log("用户取消回工作原点")
+                return
+            self._launch_jog_task(
+                request,
+                operation_text=f"轴 {axis} 正在回工作原点",
+                log_text=(
+                    f"启动轴 {axis}/{config.name} 回工作原点："
+                    f"Δ={distance:g} counts ({counts_to_mm(distance, cpm):g} mm)"
+                ),
+                checkpoint_reason=f"return axis {axis} to work origin",
+            )
+        except Exception as exc:
+            self.jog_task = None
+            self._update_task_controls()
+            self._report_error("启动回工作原点失败", exc)
+
     def _connect(self) -> None:
         try:
             self._lock_control_panels()
@@ -834,6 +1383,7 @@ class MotionControlUI:
                 parameters = self.controller.read_axis_motion_parameters(axis)
                 if not math.isclose(parameters.units, 1.0, rel_tol=0.0, abs_tol=1e-6):
                     raise SafetyError(f"轴 {axis} UNITS 应为 1，实际为 {parameters.units:g}")
+            self._initialize_coordinate_session(info)
             self.connection_status.set(f"已连接 {info.model} / {info.firmware}")
             self._log(
                 f"连接成功：{info.model}，固件 {info.firmware}，ID {info.controller_id}；"
@@ -859,7 +1409,10 @@ class MotionControlUI:
             self._refresh_axes(True)
         except Exception as exc:
             self.connection_status.set("连接失败")
+            self.controller_info = None
+            self.coordinate_session_ready = False
             self._lock_control_panels()
+            self._update_task_controls()
             self._stop_sampler()
             self.controller.disconnect()
             self._report_error("连接失败", exc)
@@ -878,10 +1431,28 @@ class MotionControlUI:
                 errors = force_safe_stop(self.controller, self.config.axes)
                 if errors:
                     self._log("断开前安全停止警告：" + "；".join(errors))
+                elif self.coordinate_session_ready:
+                    try:
+                        checkpoint = self._save_stable_coordinate_checkpoint(
+                            "normal safe disconnect"
+                        )
+                        self._log(
+                            f"安全断开前已保存坐标检查点 #{checkpoint.sequence}"
+                        )
+                    except Exception as exc:
+                        self._log("安全断开前坐标保存失败：" + str(exc))
             self.controller.disconnect()
+            self.controller_info = None
+            self.coordinate_session_ready = False
             self.connection_status.set("未连接")
+            if self.coordinate_checkpoint is not None:
+                self.coordinate_status.set(
+                    f"已断开；本机最后检查点序号 {self.coordinate_checkpoint.sequence}，"
+                    f"状态 {self.coordinate_checkpoint.phase}"
+                )
             self.operation_status.set("就绪")
             self._log("已安全断开控制器")
+            self._update_task_controls()
         except Exception as exc:
             self._report_error("断开失败", exc)
 
@@ -915,6 +1486,16 @@ class MotionControlUI:
                 deceleration=deceleration,
                 torque_limit_per_mille=torque_guard,
                 hold_seconds=hold_seconds,
+                max_distance_counts=mm_to_counts(
+                    self.config.position_limits.max_step_mm, cpm
+                ),
+                max_speed_counts_s=mm_to_counts(
+                    self.config.position_limits.max_speed_mm_per_second, cpm
+                ),
+                max_acceleration_counts_s2=mm_to_counts(
+                    self.config.position_limits.max_acceleration_mm_per_second2,
+                    cpm,
+                ),
             )
             if self.position_mode.get() == "相对":
                 if direction not in (-1, 1):
@@ -975,16 +1556,12 @@ class MotionControlUI:
             if not confirmed:
                 self._log("用户取消了位置任务")
                 return
-            self.jog_task = GuardedJogTask(
-                self.controller,
+            self._launch_jog_task(
                 request,
-                on_sample=lambda sample: self.events.put(("jog_sample", sample)),
-                on_finished=lambda result: self.events.put(("jog_finished", result)),
+                operation_text=f"轴 {axis} 位置任务运行中",
+                log_text=f"启动轴 {axis}/{config.name} 位置任务：{log_description}",
+                checkpoint_reason=f"position task axis {axis}: {log_description}",
             )
-            self._update_task_controls()
-            self.jog_task.start()
-            self.operation_status.set(f"轴 {axis} 位置任务运行中")
-            self._log(f"启动轴 {axis}/{config.name} 位置任务：{log_description}")
         except Exception as exc:
             self.jog_task = None
             self._update_task_controls()
@@ -999,6 +1576,7 @@ class MotionControlUI:
     def _start_torque(self) -> None:
         if not self._require_torque_unlock() or not self._require_idle_tasks():
             return
+        motion_marked = False
         try:
             self._require_connected()
             axis = self._selected_axis(self.torque_axis)
@@ -1054,6 +1632,8 @@ class MotionControlUI:
                 max_feedback_speed_counts_s=speed,
                 rated_torque_nm=rating,
                 allow_vertical_axis=allow_vertical,
+                displacement_hard_limit_counts=mm_to_counts(50.0, cpm),
+                feedback_speed_hard_limit_counts_s=mm_to_counts(20.0, cpm),
             )
             direction_label = config.direction_label(direction_sign)
             confirmed = messagebox.askyesno(
@@ -1076,6 +1656,10 @@ class MotionControlUI:
             if not confirmed:
                 self._log("用户取消了恒力矩任务")
                 return
+            self._mark_coordinate_motion_started(
+                f"constant torque task axis {axis}"
+            )
+            motion_marked = True
             self.torque_task = TorqueTestTask(
                 self.controller,
                 request,
@@ -1095,6 +1679,10 @@ class MotionControlUI:
             )
         except Exception as exc:
             self.torque_task = None
+            if motion_marked:
+                self._recover_stable_checkpoint_after_task(
+                    "torque task failed to start"
+                )
             self._update_task_controls()
             self._report_error("启动力矩任务失败", exc)
 
@@ -1133,6 +1721,7 @@ class MotionControlUI:
 
     def _upsert_axis_state(self, state: AxisState) -> None:
         axis = state.axis
+        self._latest_axis_states[axis] = state
         config = self.config.axis_config[axis]
         cpm = self._counts_per_mm(config)
         torque_text = "--"
@@ -1158,6 +1747,50 @@ class MotionControlUI:
         else:
             self.axis_tree.insert("", tk.END, iid=iid, values=values)
 
+    def _maybe_checkpoint_idle_coordinates(self, now: float) -> None:
+        if (
+            now < self._next_coordinate_checkpoint
+            or not self.controller.connected
+            or not self.coordinate_session_ready
+            or self._task_active()
+        ):
+            return
+        self._next_coordinate_checkpoint = (
+            now + COORDINATE_CHECKPOINT_INTERVAL_SECONDS
+        )
+        checkpoint = self.coordinate_checkpoint
+        if checkpoint is None or checkpoint.phase != PHASE_STABLE:
+            return
+        try:
+            states = tuple(
+                self._latest_axis_states[axis] for axis in self.config.axes
+            )
+        except KeyError:
+            return
+        if any(
+            state.enabled
+            or not state.idle
+            or state.status_word != 0
+            for state in states
+        ):
+            return
+        if checkpoint_matches_states(
+            checkpoint,
+            states,
+            tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+        ):
+            return
+        try:
+            saved = self._save_stable_coordinate_checkpoint(
+                "idle coordinates changed while connected"
+            )
+        except Exception as exc:
+            self._next_coordinate_checkpoint = now + 5.0
+            self.coordinate_status.set("空闲坐标自动保存失败：" + str(exc))
+            self._log("空闲坐标自动保存失败：" + str(exc))
+        else:
+            self._log(f"检测到空闲坐标变化，已保存检查点 #{saved.sequence}")
+
     def _poll_ui(self) -> None:
         self._drain_events()
         self._drain_sampler()
@@ -1166,6 +1799,7 @@ class MotionControlUI:
         if self.controller.connected and not self._task_active() and now >= self._next_status_refresh:
             self._refresh_axes(False)
             self._next_status_refresh = now + self.config.poll_interval_ms / 1000.0
+        self._maybe_checkpoint_idle_coordinates(now)
         if (
             self.sampler is not None
             and self.sampler.running
@@ -1296,6 +1930,11 @@ class MotionControlUI:
                 message += "；清理错误：" + "；".join(result.cleanup_errors)
         self._log(message)
         self.operation_status.set(message)
+        self._recover_stable_checkpoint_after_task(
+            "position task finished safely"
+            if result.succeeded
+            else "position task stopped and cleanup completed"
+        )
         self.jog_task = None
         self._update_task_controls()
         self._refresh_axes(False)
@@ -1319,6 +1958,11 @@ class MotionControlUI:
                 message += "；清理错误：" + "；".join(result.cleanup_errors)
         self._log(message)
         self.operation_status.set(message)
+        self._recover_stable_checkpoint_after_task(
+            "constant torque task finished safely"
+            if result.succeeded
+            else "constant torque task stopped and cleanup completed"
+        )
         self.torque_task = None
         self._update_task_controls()
         self._refresh_axes(False)
@@ -1414,15 +2058,44 @@ class MotionControlUI:
     def _update_task_controls(self) -> None:
         if not hasattr(self, "position_negative_button"):
             return
-        state = tk.DISABLED if self._task_active() else tk.NORMAL
+        task_active = self._task_active()
+        state = tk.DISABLED if task_active else tk.NORMAL
         self.position_negative_button.configure(state=state)
         self.position_positive_button.configure(state=state)
         self.position_absolute_button.configure(state=state)
         self.torque_start_button.configure(state=state)
+        if not hasattr(self, "coordinate_set_origin_button"):
+            return
+        connected_idle = self.controller.connected and not task_active
+        self.coordinate_set_origin_button.configure(
+            state=tk.NORMAL if connected_idle else tk.DISABLED
+        )
+        checkpoint = self.coordinate_checkpoint
+        can_restore = (
+            connected_idle
+            and not self.coordinate_session_ready
+            and checkpoint is not None
+            and checkpoint.phase == PHASE_STABLE
+            and self.coordinate_restore_confirmed.get()
+        )
+        self.coordinate_restore_button.configure(
+            state=tk.NORMAL if can_restore else tk.DISABLED
+        )
+        can_return = (
+            connected_idle
+            and self.coordinate_session_ready
+            and checkpoint is not None
+            and checkpoint.phase == PHASE_STABLE
+            and checkpoint.origin_defined
+        )
+        self.coordinate_return_button.configure(
+            state=tk.NORMAL if can_return else tk.DISABLED
+        )
 
     def _lock_control_panels(self) -> None:
         self.position_armed.set(False)
         self.position_coordinates_confirmed.set(False)
+        self.coordinate_restore_confirmed.set(False)
         self.torque_armed.set(False)
 
     def _require_connected(self) -> None:
@@ -1488,7 +2161,17 @@ class MotionControlUI:
             self._stop_tasks(wait=True)
             self._stop_sampler()
             if self.controller.connected:
-                force_safe_stop(self.controller, self.config.axes)
+                errors = force_safe_stop(self.controller, self.config.axes)
+                if not errors and self.coordinate_session_ready:
+                    try:
+                        checkpoint = self._save_stable_coordinate_checkpoint(
+                            "normal application close"
+                        )
+                        self._log(
+                            f"关闭软件前已保存坐标检查点 #{checkpoint.sequence}"
+                        )
+                    except Exception as exc:
+                        self._log("关闭软件前坐标保存失败：" + str(exc))
             self.controller.close()
         finally:
             self.root.destroy()

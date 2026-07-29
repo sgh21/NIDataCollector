@@ -25,6 +25,11 @@ MAX_HOLD_SECONDS = 30.0
 MAX_PROFILE_SECONDS = 30.0
 MAX_DISPLACEMENT_COUNTS = 100000.0
 MAX_FEEDBACK_SPEED_COUNTS_S = 40000.0
+# The formal UI converts the same 50 mm / 20 mm/s physical guards with each
+# axis scale. Z therefore needs 200000 counts and 80000 counts/s while X/Y keep
+# the old limits. Direct raw-count callers retain the conservative defaults.
+MAX_ABSOLUTE_DISPLACEMENT_COUNTS = 200000.0
+MAX_ABSOLUTE_FEEDBACK_SPEED_COUNTS_S = 80000.0
 MAX_INTERNAL_SPEED_LIMIT_RPM = 6000
 MIN_POLL_INTERVAL_SECONDS = 0.02
 EXPECTED_CST_MODE_DISPLAY = 10
@@ -47,6 +52,8 @@ class TorqueTestRequest:
     rated_torque_nm: float = 1.27
     poll_interval_seconds: float = MIN_POLL_INTERVAL_SECONDS
     allow_vertical_axis: bool = False
+    displacement_hard_limit_counts: float = MAX_DISPLACEMENT_COUNTS
+    feedback_speed_hard_limit_counts_s: float = MAX_FEEDBACK_SPEED_COUNTS_S
 
     def __post_init__(self) -> None:
         if self.axis not in (0, 1, 2):
@@ -89,13 +96,28 @@ class TorqueTestRequest:
                 f"{MAX_PROFILE_SECONDS:g} s"
             )
         _finite_range(
-            "max_displacement_counts", self.max_displacement_counts, 1.0, MAX_DISPLACEMENT_COUNTS
+            "displacement_hard_limit_counts",
+            self.displacement_hard_limit_counts,
+            1.0,
+            MAX_ABSOLUTE_DISPLACEMENT_COUNTS,
+        )
+        _finite_range(
+            "feedback_speed_hard_limit_counts_s",
+            self.feedback_speed_hard_limit_counts_s,
+            1.0,
+            MAX_ABSOLUTE_FEEDBACK_SPEED_COUNTS_S,
+        )
+        _finite_range(
+            "max_displacement_counts",
+            self.max_displacement_counts,
+            1.0,
+            self.displacement_hard_limit_counts,
         )
         _finite_range(
             "max_feedback_speed_counts_s",
             self.max_feedback_speed_counts_s,
             1.0,
-            MAX_FEEDBACK_SPEED_COUNTS_S,
+            self.feedback_speed_hard_limit_counts_s,
         )
         if self.motor_speed_limit_rpm > MAX_INTERNAL_SPEED_LIMIT_RPM:
             raise ConfigurationError(

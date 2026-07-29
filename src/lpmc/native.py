@@ -365,6 +365,8 @@ class NativeLibrary:
             "ZAux_Direct_SetAccel",
             "ZAux_Direct_SetDecel",
             "ZAux_Direct_SetFastDec",
+            "ZAux_Direct_SetDpos",
+            "ZAux_Direct_SetMpos",
             "ZAux_Direct_SetDAC",
         ):
             bind(name, [Handle, ctypes.c_int, ctypes.c_float])

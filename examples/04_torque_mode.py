@@ -88,6 +88,12 @@ def main() -> None:
             else args.max_speed_mm_s,
             axis_config.counts_per_mm,
         ),
+        displacement_hard_limit_counts=mm_to_counts(
+            50.0, axis_config.counts_per_mm
+        ),
+        feedback_speed_hard_limit_counts_s=mm_to_counts(
+            20.0, axis_config.counts_per_mm
+        ),
         rated_torque_nm=axis_config.rated_torque_nm,
         allow_vertical_axis=args.allow_z,
     )

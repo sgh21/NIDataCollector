@@ -32,6 +32,13 @@ poll_interval_seconds = 0.1
 # 状态表轮询周期；四张实时遥测曲线使用独立的 20 ms 采样线程。
 poll_interval_ms = 500
 
+[position_limits]
+# 正式位置模式的物理硬上限。进入底层前按每个轴自己的 counts_per_mm 换算，
+# 因此 X/Y 为 100000 counts，而 Z 为 200000 counts，物理步幅均为 50 mm。
+max_step_mm = 50.0
+max_speed_mm_per_second = 5.0
+max_acceleration_mm_per_second2 = 50.0
+
 [torque_defaults]
 # 2026-07-17：X 轴 10% 已确认命令和实际转矩均到达，但仅位移约 0.095 mm。
 # 以下是可编辑的恒力矩 CST 调试启动值，不是安全硬上限；程序仍保留 100% 转矩、
@@ -46,9 +53,9 @@ hold_seconds = 8.0
 max_displacement_mm = 5.0
 max_speed_mm_per_second = 20.0
 
-# 2026-07-16 实机确认：
+# 2026-07-16 实机确认 X/Y 为 2000 counts/mm；2026-07-29 用户进一步确认
+# Z 轴为 4000 counts/mm。所有物理量必须逐轴换算，不再假设三轴比例相同。
 #   轴0正向 = X+，轴1正向 = Y+，轴2正向 = Z+
-#   1000 计数 = 0.5 mm，因此 2000 计数/mm。
 #   0x6091:02 三轴均读回 10000，即每电机转的外部位置指令计数。
 # 控制器 UNITS 保持 1；毫米换算只在上位机软件中进行。
 [axes.0]
@@ -75,5 +82,5 @@ positive_direction = "Z+"
 mapping_confirmed = true
 rated_torque_nm = 1.27
 units = 1.0
-counts_per_mm = 2000.0
+counts_per_mm = 4000.0
 command_counts_per_motor_revolution = 10000.0
