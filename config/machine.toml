@@ -1,0 +1,79 @@
+[controller]
+ip = "192.168.0.11"
+axes = [0, 1, 2]
+axis_mapping_confirmed = true
+
+[hardware]
+controller_model = "ECI3428"
+servo_drive_model = "SV630NS2R8I"
+servo_drive_count = 3
+
+# 铭牌确认：三个电机的额定转矩均为 1.27 N·m。
+[hardware.motor]
+rated_torque_nm = 1.27
+count = 3
+
+[ethercat]
+# 控制型 UI/写操作例程连接后按需执行安全、幂等的总线初始化。
+# 只读诊断和备份例程不会自动写入设备。
+auto_initialize_on_control_connect = true
+slot = 0
+expected_node_count = 3
+vendor_id = 0x00100000
+product_code = 0x000C0112
+revision = 0x00010000
+axis_type = 65
+drive_profile = 30
+scan_timeout_seconds = 8.0
+operational_timeout_seconds = 5.0
+poll_interval_seconds = 0.1
+
+[ui]
+# 状态表轮询周期；四张实时遥测曲线使用独立的 20 ms 采样线程。
+poll_interval_ms = 500
+
+[torque_defaults]
+# 2026-07-17：X 轴 10% 已确认命令和实际转矩均到达，但仅位移约 0.095 mm。
+# 以下是可编辑的恒力矩 CST 调试启动值，不是安全硬上限；程序仍保留 100% 转矩、
+# 50 mm 位移、20 mm/s 速度、30 s 目标保持和 30 s 单段曲线的独立硬限制。
+target_percent = 20.0
+max_actual_percent = 50.0
+# 先用 1% 探测命令链，再按最大斜率 5%/s 的平滑 S 曲线上升到目标；
+# 目标 DAC 与 0x6071 均确认后才开始计时，保持结束后以 100%/s 平滑卸矩。
+ramp_percent_per_second = 5.0
+torque_fall_percent_per_second = 100.0
+hold_seconds = 8.0
+max_displacement_mm = 5.0
+max_speed_mm_per_second = 20.0
+
+# 2026-07-16 实机确认：
+#   轴0正向 = X+，轴1正向 = Y+，轴2正向 = Z+
+#   1000 计数 = 0.5 mm，因此 2000 计数/mm。
+#   0x6091:02 三轴均读回 10000，即每电机转的外部位置指令计数。
+# 控制器 UNITS 保持 1；毫米换算只在上位机软件中进行。
+[axes.0]
+name = "X"
+positive_direction = "X+"
+mapping_confirmed = true
+rated_torque_nm = 1.27
+units = 1.0
+counts_per_mm = 2000.0
+command_counts_per_motor_revolution = 10000.0
+
+[axes.1]
+name = "Y"
+positive_direction = "Y+"
+mapping_confirmed = true
+rated_torque_nm = 1.27
+units = 1.0
+counts_per_mm = 2000.0
+command_counts_per_motor_revolution = 10000.0
+
+[axes.2]
+name = "Z"
+positive_direction = "Z+"
+mapping_confirmed = true
+rated_torque_nm = 1.27
+units = 1.0
+counts_per_mm = 2000.0
+command_counts_per_motor_revolution = 10000.0

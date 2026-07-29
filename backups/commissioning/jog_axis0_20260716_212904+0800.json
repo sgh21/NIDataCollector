@@ -1,0 +1,161 @@
+{
+  "captured_at": "2026-07-16T21:29:04.530634+08:00",
+  "safety_note": "PC-side commissioning guard; not a safety-rated stop function",
+  "result": {
+    "request": {
+      "axis": 0,
+      "distance": -10000.0,
+      "speed": 1000.0,
+      "acceleration": 10000.0,
+      "deceleration": 10000.0,
+      "torque_limit_per_mille": 200,
+      "hold_seconds": 3.0,
+      "timeout_seconds": null
+    },
+    "completed": true,
+    "stopped_by_user": false,
+    "failure": null,
+    "cleanup_errors": [],
+    "original_parameters": {
+      "units": 1.0,
+      "speed": 1000.0,
+      "acceleration": 10000.0,
+      "deceleration": 0.0
+    },
+    "before_axis": {
+      "axis": 0,
+      "axis_type": 65,
+      "axis_address": 1,
+      "enabled": false,
+      "idle": true,
+      "command_position": 5076.0,
+      "feedback_position": 5076.0,
+      "feedback_speed": 0.0,
+      "status_word": 0,
+      "drive_profile": 30,
+      "torque": {
+        "per_mille": 0,
+        "percent": 0.0,
+        "newton_metre": null
+      },
+      "torque_error": null
+    },
+    "before_drive": {
+      "slot": 0,
+      "node": 0,
+      "bus_node": {
+        "slot": 0,
+        "node": 0,
+        "raw_status": 1,
+        "exists": true,
+        "communication_error": false,
+        "node_error": false,
+        "vendor_id": 1048576,
+        "product_code": 786706,
+        "revision": 65536,
+        "alias": 0,
+        "read_error": null
+      },
+      "status_word": 5712,
+      "standard_error_code": 0,
+      "mode_display": 8,
+      "manufacturer_fault_code": 0,
+      "digital_input_electrical_status": 31,
+      "actual_position": 5076,
+      "actual_velocity": 152,
+      "actual_torque_per_mille": 0,
+      "read_errors": []
+    },
+    "movement_axis": {
+      "axis": 0,
+      "axis_type": 65,
+      "axis_address": 1,
+      "enabled": true,
+      "idle": true,
+      "command_position": -4924.0,
+      "feedback_position": -4924.0,
+      "feedback_speed": 0.0,
+      "status_word": 0,
+      "drive_profile": 30,
+      "torque": {
+        "per_mille": 0,
+        "percent": 0.0,
+        "newton_metre": null
+      },
+      "torque_error": null
+    },
+    "movement_drive": {
+      "slot": 0,
+      "node": 0,
+      "bus_node": {
+        "slot": 0,
+        "node": 0,
+        "raw_status": 1,
+        "exists": true,
+        "communication_error": false,
+        "node_error": false,
+        "vendor_id": 1048576,
+        "product_code": 786706,
+        "revision": 65536,
+        "alias": 0,
+        "read_error": null
+      },
+      "status_word": 5687,
+      "standard_error_code": 0,
+      "mode_display": 8,
+      "manufacturer_fault_code": 0,
+      "digital_input_electrical_status": 31,
+      "actual_position": -4924,
+      "actual_velocity": 0,
+      "actual_torque_per_mille": -14,
+      "read_errors": []
+    },
+    "after_axis": {
+      "axis": 0,
+      "axis_type": 65,
+      "axis_address": 1,
+      "enabled": false,
+      "idle": true,
+      "command_position": -4922.0,
+      "feedback_position": -4922.0,
+      "feedback_speed": 0.0,
+      "status_word": 0,
+      "drive_profile": 30,
+      "torque": {
+        "per_mille": 0,
+        "percent": 0.0,
+        "newton_metre": null
+      },
+      "torque_error": null
+    },
+    "after_drive": {
+      "slot": 0,
+      "node": 0,
+      "bus_node": {
+        "slot": 0,
+        "node": 0,
+        "raw_status": 1,
+        "exists": true,
+        "communication_error": false,
+        "node_error": false,
+        "vendor_id": 1048576,
+        "product_code": 786706,
+        "revision": 65536,
+        "alias": 0,
+        "read_error": null
+      },
+      "status_word": 5712,
+      "standard_error_code": 0,
+      "mode_display": 8,
+      "manufacturer_fault_code": 0,
+      "digital_input_electrical_status": 31,
+      "actual_position": -4921,
+      "actual_velocity": 0,
+      "actual_torque_per_mille": 0,
+      "read_errors": []
+    },
+    "final_master_enabled": false,
+    "max_abs_torque_per_mille": 93,
+    "elapsed_seconds": 13.703000000001339
+  }
+}

@@ -1,0 +1,9 @@
+name: lpmc
+channels:
+  - defaults
+dependencies:
+  - python=3.11
+  - pip
+  - tk
+  - pip:
+      - -e .

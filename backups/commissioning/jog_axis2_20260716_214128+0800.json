@@ -1,0 +1,30 @@
+{
+  "captured_at": "2026-07-16T21:41:28.693778+08:00",
+  "safety_note": "PC-side commissioning guard; not a safety-rated stop function",
+  "result": {
+    "request": {
+      "axis": 2,
+      "distance": 25000.0,
+      "speed": 5000.0,
+      "acceleration": 10000.0,
+      "deceleration": 10000.0,
+      "torque_limit_per_mille": 200,
+      "hold_seconds": 3.0,
+      "timeout_seconds": null
+    },
+    "completed": false,
+    "stopped_by_user": false,
+    "failure": "SafetyError: Drive node 2 has an active error/warning: 0x603F=0x5444, 0x203F=0x9520952",
+    "cleanup_errors": [],
+    "original_parameters": null,
+    "before_axis": null,
+    "before_drive": null,
+    "movement_axis": null,
+    "movement_drive": null,
+    "after_axis": null,
+    "after_drive": null,
+    "final_master_enabled": null,
+    "max_abs_torque_per_mille": 0,
+    "elapsed_seconds": 0.07800000000133878
+  }
+}
