@@ -156,6 +156,24 @@ class CoordinateNative:
         raise AssertionError(name)
 
 
+class CoupledCoordinateNative(CoordinateNative):
+    """Model old firmware where writing MPOS also refreshes DPOS."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.writes: list[tuple[str, int, float]] = []
+
+    def set_float(
+        self, name: str, _handle: Handle, axis: int, value: float
+    ) -> None:
+        self.writes.append((name, axis, float(value)))
+        if name == "ZAux_Direct_SetMpos":
+            self.mpos[axis] = float(value)
+            self.dpos[axis] = 0.0
+            return
+        super().set_float(name, _handle, axis, value)
+
+
 class TorqueControllerConfigurationTests(unittest.TestCase):
     def test_lightweight_kinematics_reads_only_mpos_and_mspeed(self) -> None:
         controller = controller_with(FakeNative())
@@ -234,6 +252,26 @@ class TorqueControllerConfigurationTests(unittest.TestCase):
 
         self.assertEqual(native.dpos, {0: 0.0, 1: -100.0, 2: 400.0})
         self.assertEqual(native.mpos, {0: 0.0, 1: -101.0, 2: 401.0})
+
+    def test_coordinate_update_retries_with_dpos_last_for_coupled_firmware(
+        self,
+    ) -> None:
+        native = CoupledCoordinateNative()
+        controller = controller_with(native)  # type: ignore[arg-type]
+
+        controller.set_axes_coordinates({2: (-119987.0, -119987.0)})
+
+        self.assertEqual(native.dpos[2], -119987.0)
+        self.assertEqual(native.mpos[2], -119987.0)
+        self.assertEqual(
+            native.writes,
+            [
+                ("ZAux_Direct_SetDpos", 2, -119987.0),
+                ("ZAux_Direct_SetMpos", 2, -119987.0),
+                ("ZAux_Direct_SetMpos", 2, -119987.0),
+                ("ZAux_Direct_SetDpos", 2, -119987.0),
+            ],
+        )
 
     def test_coordinate_readback_failure_rolls_back_every_axis(self) -> None:
         native = CoordinateNative(ignore_axis=1)

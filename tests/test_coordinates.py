@@ -8,9 +8,11 @@ from lpmc.config import AxisConfig
 from lpmc.coordinates import (
     PHASE_MOTION_IN_PROGRESS,
     CoordinateCheckpointStore,
+    build_coordinate_offset_repair_plan,
     capture_stable_coordinates,
     checkpoint_compatibility_errors,
     checkpoint_matches_states,
+    interrupted_motion_continuity_errors,
 )
 from lpmc.models import (
     AxisState,
@@ -20,7 +22,11 @@ from lpmc.models import (
 )
 
 
-def axis_state(axis: int, position: float) -> AxisState:
+def axis_state(
+    axis: int,
+    position: float,
+    feedback_position: float | None = None,
+) -> AxisState:
     return AxisState(
         axis=axis,
         axis_type=65,
@@ -28,7 +34,9 @@ def axis_state(axis: int, position: float) -> AxisState:
         enabled=False,
         idle=True,
         command_position=position,
-        feedback_position=position,
+        feedback_position=(
+            position if feedback_position is None else feedback_position
+        ),
         feedback_speed=0.0,
         status_word=0,
         drive_profile=30,
@@ -196,6 +204,104 @@ class CoordinatePersistenceTests(unittest.TestCase):
                     )
                 ),
             )
+
+    def test_interrupted_motion_continuity_uses_constant_drive_offsets(self) -> None:
+        info = ControllerInfo("ECI3428", "20170813", "260503606")
+        configs = axis_configs()
+        saved_states = tuple(
+            axis_state(axis, value)
+            for axis, value in enumerate((100.0, -200.0, -199975.0))
+        )
+        saved_drive_positions = {0: 100, 1: -200, 2: -79979}
+        current_states = tuple(
+            axis_state(axis, value)
+            for axis, value in enumerate((100.0, -200.0, -260728.0))
+        )
+        current_drive_positions = {0: 100, 1: -200, 2: -140732}
+        with tempfile.TemporaryDirectory() as directory:
+            store = CoordinateCheckpointStore(
+                Path(directory) / "coordinate_state.json"
+            )
+            store.save_stable(
+                controller_info=info,
+                states=saved_states,
+                axis_configs=configs,
+                drive_actual_positions=saved_drive_positions,
+                origin_defined=True,
+                reason="before interrupted motion",
+            )
+            checkpoint = store.mark_motion_started("axis 2 move")
+
+            errors = interrupted_motion_continuity_errors(
+                checkpoint,
+                current_states,
+                current_drive_positions,
+            )
+            bad_errors = interrupted_motion_continuity_errors(
+                checkpoint,
+                current_states,
+                {**current_drive_positions, 2: -140700},
+            )
+            missing_errors = interrupted_motion_continuity_errors(
+                checkpoint,
+                current_states,
+                {0: 100, 1: -200},
+            )
+
+        self.assertEqual(errors, ())
+        self.assertIn("MPOS/drive offset changed", " ".join(bad_errors))
+        self.assertIn(
+            "current drive actual position is unavailable",
+            " ".join(missing_errors),
+        )
+
+    def test_offset_repair_preserves_debug_motion_and_only_writes_reset_axis(
+        self,
+    ) -> None:
+        info = ControllerInfo("ECI3428", "20170813", "260503606")
+        configs = axis_configs()
+        saved_states = (
+            axis_state(0, 14.0),
+            axis_state(1, 7855.0, 7856.0),
+            axis_state(2, -1.0),
+        )
+        saved_drive_positions = {0: 14, 1: 7856, 2: 119986}
+        current_states = (
+            axis_state(0, 14.0),
+            axis_state(1, -49998.0),
+            axis_state(2, 119986.0),
+        )
+        current_drive_positions = {0: 14, 1: -49996, 2: 119986}
+        with tempfile.TemporaryDirectory() as directory:
+            store = CoordinateCheckpointStore(
+                Path(directory) / "coordinate_state.json"
+            )
+            store.save_stable(
+                controller_info=info,
+                states=saved_states,
+                axis_configs=configs,
+                drive_actual_positions=saved_drive_positions,
+                origin_defined=True,
+                reason="before failed torque task",
+            )
+            checkpoint = store.mark_motion_started("constant torque task axis 1")
+
+            plan = build_coordinate_offset_repair_plan(
+                checkpoint,
+                current_states,
+                current_drive_positions,
+            )
+
+        by_axis = {item.axis: item for item in plan}
+        self.assertFalse(by_axis[0].requires_write)
+        self.assertFalse(by_axis[1].requires_write)
+        self.assertEqual(by_axis[1].target_command_position, -49997.0)
+        self.assertEqual(by_axis[1].target_feedback_position, -49996.0)
+        self.assertTrue(by_axis[2].requires_write)
+        self.assertEqual(by_axis[2].saved_command_offset, -119987.0)
+        self.assertEqual(by_axis[2].target_command_position, -1.0)
+        self.assertEqual(by_axis[2].target_feedback_position, -1.0)
+        self.assertEqual(by_axis[2].command_adjustment, -119987.0)
 
 
 if __name__ == "__main__":

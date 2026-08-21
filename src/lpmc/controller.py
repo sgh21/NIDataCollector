@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from pathlib import Path
 from types import TracebackType
 from typing import Iterable
@@ -354,28 +355,64 @@ class ZMotionController:
                     native.get_float("ZAux_Direct_GetMpos", handle, axis),
                 )
 
+            def write_and_verify(
+                axis: int,
+                expected_dpos: float,
+                expected_mpos: float,
+            ) -> None:
+                attempts: list[str] = []
+                write_orders = (
+                    (
+                        "DPOS->MPOS",
+                        (
+                            ("ZAux_Direct_SetDpos", expected_dpos),
+                            ("ZAux_Direct_SetMpos", expected_mpos),
+                        ),
+                    ),
+                    (
+                        "MPOS->DPOS",
+                        (
+                            ("ZAux_Direct_SetMpos", expected_mpos),
+                            ("ZAux_Direct_SetDpos", expected_dpos),
+                        ),
+                    ),
+                )
+                for label, writes in write_orders:
+                    for name, value in writes:
+                        native.set_float(name, handle, axis, value)
+                        # Old ECI3428 firmware may update the paired CSP coordinate
+                        # on the next controller cycle. Let each half of the pair
+                        # settle so a delayed MPOS update cannot overwrite the DPOS
+                        # that intentionally follows it on the compatibility retry.
+                        time.sleep(0.02)
+                    actual_dpos = native.get_float(
+                        "ZAux_Direct_GetDpos", handle, axis
+                    )
+                    actual_mpos = native.get_float(
+                        "ZAux_Direct_GetMpos", handle, axis
+                    )
+                    attempts.append(
+                        f"{label}: DPOS {actual_dpos:g}/{expected_dpos:g}, "
+                        f"MPOS {actual_mpos:g}/{expected_mpos:g}"
+                    )
+                    if (
+                        abs(actual_dpos - expected_dpos) <= tolerance
+                        and abs(actual_mpos - expected_mpos) <= tolerance
+                    ):
+                        return
+                raise SafetyError(
+                    f"Axis {axis} coordinate readback mismatch after bounded retries; "
+                    + "; ".join(attempts)
+                )
+
             try:
                 for axis, (dpos, mpos) in sorted(normalized.items()):
-                    native.set_float("ZAux_Direct_SetDpos", handle, axis, dpos)
-                    native.set_float("ZAux_Direct_SetMpos", handle, axis, mpos)
-                for axis, (expected_dpos, expected_mpos) in sorted(normalized.items()):
-                    actual_dpos = native.get_float("ZAux_Direct_GetDpos", handle, axis)
-                    actual_mpos = native.get_float("ZAux_Direct_GetMpos", handle, axis)
-                    if (
-                        abs(actual_dpos - expected_dpos) > tolerance
-                        or abs(actual_mpos - expected_mpos) > tolerance
-                    ):
-                        raise SafetyError(
-                            f"Axis {axis} coordinate readback mismatch: "
-                            f"DPOS {actual_dpos:g}/{expected_dpos:g}, "
-                            f"MPOS {actual_mpos:g}/{expected_mpos:g}"
-                        )
+                    write_and_verify(axis, dpos, mpos)
             except BaseException as exc:
                 rollback_errors: list[str] = []
                 for axis, (dpos, mpos) in sorted(original.items()):
                     try:
-                        native.set_float("ZAux_Direct_SetDpos", handle, axis, dpos)
-                        native.set_float("ZAux_Direct_SetMpos", handle, axis, mpos)
+                        write_and_verify(axis, dpos, mpos)
                     except BaseException as rollback_exc:
                         rollback_errors.append(
                             f"axis {axis}: {type(rollback_exc).__name__}: {rollback_exc}"

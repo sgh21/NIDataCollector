@@ -35,6 +35,23 @@ class AxisCoordinate:
 
 
 @dataclass(frozen=True, slots=True)
+class AxisCoordinateOffsetRepair:
+    axis: int
+    name: str
+    counts_per_mm: float
+    current_command_position: float
+    current_feedback_position: float
+    current_drive_actual_position: int
+    saved_command_offset: float
+    saved_feedback_offset: float
+    target_command_position: float
+    target_feedback_position: float
+    command_adjustment: float
+    feedback_adjustment: float
+    requires_write: bool
+
+
+@dataclass(frozen=True, slots=True)
 class CoordinateCheckpoint:
     schema_version: int
     sequence: int
@@ -382,6 +399,159 @@ def checkpoint_matches_states(
         <= tolerance_counts
         for coordinate in checkpoint.axes
     )
+
+
+def coordinate_offset_continuity_errors(
+    checkpoint: CoordinateCheckpoint,
+    states: Iterable[AxisState],
+    drive_actual_positions: Mapping[int, int | None],
+    *,
+    tolerance_counts: float = 2.0,
+) -> tuple[str, ...]:
+    """Check that controller coordinates kept the same offset from drive position."""
+
+    if not math.isfinite(tolerance_counts) or tolerance_counts < 0:
+        raise ConfigurationError(
+            "Coordinate continuity tolerance must be non-negative and finite"
+        )
+    errors: list[str] = []
+    current_by_axis = {state.axis: state for state in states}
+    saved_by_axis = {coordinate.axis: coordinate for coordinate in checkpoint.axes}
+    if set(current_by_axis) != set(saved_by_axis):
+        errors.append(
+            f"current axes {sorted(current_by_axis)} != saved axes "
+            f"{sorted(saved_by_axis)}"
+        )
+        return tuple(errors)
+
+    for axis in sorted(saved_by_axis):
+        saved = saved_by_axis[axis]
+        current = current_by_axis[axis]
+        current_drive = drive_actual_positions.get(axis)
+        if saved.drive_actual_position is None:
+            errors.append(f"axis {axis} saved drive actual position is unavailable")
+            continue
+        if current_drive is None:
+            errors.append(f"axis {axis} current drive actual position is unavailable")
+            continue
+        saved_dpos_offset = (
+            saved.command_position - saved.drive_actual_position
+        )
+        current_dpos_offset = current.command_position - current_drive
+        saved_mpos_offset = (
+            saved.feedback_position - saved.drive_actual_position
+        )
+        current_mpos_offset = current.feedback_position - current_drive
+        if abs(current_dpos_offset - saved_dpos_offset) > tolerance_counts:
+            errors.append(
+                f"axis {axis} DPOS/drive offset changed by "
+                f"{current_dpos_offset - saved_dpos_offset:+g} counts"
+            )
+        if abs(current_mpos_offset - saved_mpos_offset) > tolerance_counts:
+            errors.append(
+                f"axis {axis} MPOS/drive offset changed by "
+                f"{current_mpos_offset - saved_mpos_offset:+g} counts"
+            )
+    return tuple(errors)
+
+
+def interrupted_motion_continuity_errors(
+    checkpoint: CoordinateCheckpoint,
+    states: Iterable[AxisState],
+    drive_actual_positions: Mapping[int, int | None],
+    *,
+    tolerance_counts: float = 2.0,
+) -> tuple[str, ...]:
+    errors: list[str] = []
+    if checkpoint.phase != PHASE_MOTION_IN_PROGRESS:
+        errors.append(
+            f"checkpoint phase is {checkpoint.phase!r}, expected "
+            f"{PHASE_MOTION_IN_PROGRESS!r}"
+        )
+    errors.extend(
+        coordinate_offset_continuity_errors(
+            checkpoint,
+            states,
+            drive_actual_positions,
+            tolerance_counts=tolerance_counts,
+        )
+    )
+    return tuple(errors)
+
+
+def build_coordinate_offset_repair_plan(
+    checkpoint: CoordinateCheckpoint,
+    states: Iterable[AxisState],
+    drive_actual_positions: Mapping[int, int | None],
+    *,
+    tolerance_counts: float = 2.0,
+) -> tuple[AxisCoordinateOffsetRepair, ...]:
+    """Reapply saved work-coordinate offsets at each drive's current position."""
+
+    if checkpoint.phase != PHASE_MOTION_IN_PROGRESS:
+        raise SafetyError(
+            "Coordinate-offset repair requires a motion_in_progress checkpoint"
+        )
+    if not checkpoint.origin_defined:
+        raise SafetyError(
+            "Coordinate-offset repair requires a previously defined work origin"
+        )
+    if not math.isfinite(tolerance_counts) or tolerance_counts < 0:
+        raise ConfigurationError(
+            "Coordinate repair tolerance must be non-negative and finite"
+        )
+    current_by_axis = {state.axis: state for state in states}
+    saved_by_axis = {coordinate.axis: coordinate for coordinate in checkpoint.axes}
+    if set(current_by_axis) != set(saved_by_axis):
+        raise SafetyError(
+            f"Current axes {sorted(current_by_axis)} do not match saved axes "
+            f"{sorted(saved_by_axis)}"
+        )
+
+    repairs: list[AxisCoordinateOffsetRepair] = []
+    for axis in sorted(saved_by_axis):
+        saved = saved_by_axis[axis]
+        current = current_by_axis[axis]
+        current_drive = drive_actual_positions.get(axis)
+        if saved.drive_actual_position is None:
+            raise SafetyError(
+                f"Axis {axis} saved drive actual position is unavailable"
+            )
+        if current_drive is None:
+            raise SafetyError(
+                f"Axis {axis} current drive actual position is unavailable"
+            )
+        saved_command_offset = (
+            saved.command_position - saved.drive_actual_position
+        )
+        saved_feedback_offset = (
+            saved.feedback_position - saved.drive_actual_position
+        )
+        target_command = current_drive + saved_command_offset
+        target_feedback = current_drive + saved_feedback_offset
+        command_adjustment = target_command - current.command_position
+        feedback_adjustment = target_feedback - current.feedback_position
+        repairs.append(
+            AxisCoordinateOffsetRepair(
+                axis=axis,
+                name=saved.name,
+                counts_per_mm=saved.counts_per_mm,
+                current_command_position=current.command_position,
+                current_feedback_position=current.feedback_position,
+                current_drive_actual_position=current_drive,
+                saved_command_offset=saved_command_offset,
+                saved_feedback_offset=saved_feedback_offset,
+                target_command_position=target_command,
+                target_feedback_position=target_feedback,
+                command_adjustment=command_adjustment,
+                feedback_adjustment=feedback_adjustment,
+                requires_write=(
+                    abs(command_adjustment) > tolerance_counts
+                    or abs(feedback_adjustment) > tolerance_counts
+                ),
+            )
+        )
+    return tuple(repairs)
 
 
 def _validate_coordinate_states(states: Iterable[AxisState]) -> None:

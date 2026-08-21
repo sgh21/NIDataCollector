@@ -11,11 +11,15 @@ from .commissioning import (
 from .controller import ZMotionController
 from .coordinates import (
     AxisCoordinate,
+    AxisCoordinateOffsetRepair,
     CoordinateCheckpoint,
     CoordinateCheckpointStore,
+    build_coordinate_offset_repair_plan,
     capture_stable_coordinates,
     checkpoint_compatibility_errors,
     checkpoint_matches_states,
+    coordinate_offset_continuity_errors,
+    interrupted_motion_continuity_errors,
 )
 from .ethercat import ensure_ethercat_ready
 from .errors import ConfigurationError, SafetyError, ZMotionApiError, ZMotionError
@@ -54,6 +58,7 @@ __all__ = [
     "AccelerationEstimator",
     "AxisKinematics",
     "AxisCoordinate",
+    "AxisCoordinateOffsetRepair",
     "AxisMotionParameters",
     "AxisState",
     "AxisType",
@@ -90,8 +95,11 @@ __all__ = [
     "execute_guarded_jog",
     "execute_guarded_torque",
     "capture_stable_coordinates",
+    "build_coordinate_offset_repair_plan",
     "checkpoint_compatibility_errors",
     "checkpoint_matches_states",
+    "coordinate_offset_continuity_errors",
     "ensure_ethercat_ready",
     "force_safe_stop",
+    "interrupted_motion_continuity_errors",
 ]

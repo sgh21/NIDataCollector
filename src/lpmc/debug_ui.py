@@ -29,14 +29,26 @@ from .commissioning import (
 )
 from .config import MachineConfig
 from .controller import ZMotionController
+from .coordinates import (
+    PHASE_STABLE,
+    CoordinateCheckpoint,
+    CoordinateCheckpointStore,
+    capture_stable_coordinates,
+    checkpoint_compatibility_errors,
+    checkpoint_matches_states,
+    coordinate_offset_continuity_errors,
+)
 from .ethercat import ensure_ethercat_ready
 from .conversion import counts_to_mm
+from .errors import SafetyError
 from .models import AxisState, DriveNodeState
 
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "config" / "machine.toml"
 COMMISSIONING_BACKUP_DIR = ROOT / "backups" / "commissioning"
+COORDINATE_STATE_PATH = ROOT / "backups" / "runtime" / "coordinate_state.json"
+COORDINATE_TOLERANCE_COUNTS = 2.0
 
 
 class SafeJogUI:
@@ -44,6 +56,13 @@ class SafeJogUI:
         self.root = root
         self.config = MachineConfig.load(CONFIG_PATH)
         self.controller = ZMotionController()
+        self.coordinate_store = CoordinateCheckpointStore(COORDINATE_STATE_PATH)
+        self.coordinate_checkpoint: CoordinateCheckpoint | None = None
+        self.controller_info = None
+        self.coordinate_journal_ready = False
+        self.coordinate_gate_reason = "尚未连接并核对共享坐标检查点"
+        self._coordinate_motion_marked = False
+        self.ethercat_reinitialized_on_connect = False
         self.events: SimpleQueue[tuple[str, object]] = SimpleQueue()
         self.task: GuardedJogTask | None = None
         self._last_refresh = 0.0
@@ -54,6 +73,9 @@ class SafeJogUI:
         self.ip = tk.StringVar(value=self.config.ip)
         self.connection_status = tk.StringVar(value="未连接")
         self.phase = tk.StringVar(value="等待连接")
+        self.coordinate_guard_status = tk.StringVar(
+            value="坐标事务：尚未连接；普通调试步进已锁定"
+        )
         self.axis = tk.StringVar(value=next(iter(self.axis_selections)))
         self.step = tk.StringVar(value="50000")
         self.speed = tk.StringVar(value="5000")
@@ -190,9 +212,15 @@ class SafeJogUI:
             ),
             foreground="#a00000",
         ).grid(row=4, column=0, columnspan=7, sticky=tk.W, padx=4, pady=(0, 8))
+        ttk.Label(
+            controls,
+            textvariable=self.coordinate_guard_status,
+            foreground="#805000",
+            wraplength=1000,
+        ).grid(row=5, column=0, columnspan=7, sticky=tk.W, padx=4, pady=(0, 8))
 
         buttons = ttk.Frame(controls)
-        buttons.grid(row=5, column=0, columnspan=7, sticky=tk.W)
+        buttons.grid(row=6, column=0, columnspan=7, sticky=tk.W)
         self.negative_button = ttk.Button(
             buttons,
             text="执行负向 － 步进",
@@ -264,6 +292,11 @@ class SafeJogUI:
             messagebox.showwarning("运动进行中", "请先停止当前步进。", parent=self.root)
             return
         try:
+            self.armed.set(False)
+            self.e952_escape.set(False)
+            self.coordinate_journal_ready = False
+            self.coordinate_gate_reason = "正在连接并核对共享坐标检查点"
+            self._axis_selected()
             self.connection_status.set("正在连接控制器")
             self.root.update_idletasks()
             info = self.controller.connect(self.ip.get().strip())
@@ -273,10 +306,11 @@ class SafeJogUI:
                 self.config.axes,
                 progress=self._connection_progress,
             )
+            self.controller_info = info
+            self.ethercat_reinitialized_on_connect = not report.already_ready
+            self._initialize_coordinate_guard()
             self.connection_status.set(f"已连接 {info.model} / {info.firmware}")
             self.phase.set("已连接，等待解锁")
-            self.armed.set(False)
-            self.e952_escape.set(False)
             self._axis_selected()
             bus = self.controller.read_bus_state(
                 slot=self.config.ethercat.slot,
@@ -295,6 +329,12 @@ class SafeJogUI:
             self._refresh_axes(True)
         except Exception as exc:
             self.connection_status.set("连接失败")
+            self.controller_info = None
+            self.coordinate_journal_ready = False
+            self.coordinate_gate_reason = "连接或坐标核对失败"
+            self.coordinate_guard_status.set(
+                "坐标事务：连接或坐标核对失败；普通调试步进已锁定"
+            )
             self.controller.disconnect()
             self._report_error("连接失败", exc)
 
@@ -302,6 +342,186 @@ class SafeJogUI:
         self.connection_status.set(message)
         self._log("连接流程：" + message)
         self.root.update_idletasks()
+
+    def _set_coordinate_gate(self, ready: bool, reason: str) -> None:
+        self.coordinate_journal_ready = bool(ready)
+        self.coordinate_gate_reason = str(reason)
+        state = "已核对，可执行普通调试步进" if ready else "未核对，普通调试步进已锁定"
+        self.coordinate_guard_status.set(f"坐标事务：{state}；{reason}")
+        self._log(self.coordinate_guard_status.get())
+        self._set_motion_buttons(
+            not (self.task is not None and self.task.running)
+        )
+
+    def _initialize_coordinate_guard(self) -> None:
+        if self.controller_info is None:
+            self._set_coordinate_gate(False, "缺少当前控制器身份")
+            return
+        try:
+            checkpoint = self.coordinate_store.load()
+        except Exception as exc:
+            self.coordinate_checkpoint = None
+            self._set_coordinate_gate(False, f"共享坐标检查点损坏：{exc}")
+            return
+        self.coordinate_checkpoint = checkpoint
+        if checkpoint is None:
+            self._set_coordinate_gate(
+                False,
+                "没有共享坐标检查点；请先使用正式 UI 建立/确认工作坐标",
+            )
+            return
+        errors = checkpoint_compatibility_errors(
+            checkpoint,
+            self.controller_info,
+            self.config.axis_config,
+        )
+        if errors:
+            self._set_coordinate_gate(
+                False,
+                "检查点与控制器/轴比例不兼容：" + "；".join(errors),
+            )
+            return
+        try:
+            states, drive_positions = capture_stable_coordinates(
+                self.controller,
+                self.config.axes,
+                tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+            )
+        except Exception as exc:
+            initialization = (
+                "本次执行过 EtherCAT 自动初始化；"
+                if self.ethercat_reinitialized_on_connect
+                else ""
+            )
+            self._set_coordinate_gate(
+                False,
+                initialization
+                + "当前三轴不能完成无报警稳定核对："
+                + str(exc)
+                + "。仅精确 E952.0 的 Z+ 脱离模式可继续预检",
+            )
+            return
+        continuity_errors = coordinate_offset_continuity_errors(
+            checkpoint,
+            states,
+            drive_positions,
+            tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+        )
+        if continuity_errors:
+            initialization = (
+                "EtherCAT 自动初始化后" if self.ethercat_reinitialized_on_connect else ""
+            )
+            self._set_coordinate_gate(
+                False,
+                initialization
+                + "控制器/驱动编码器偏移不连续："
+                + "；".join(continuity_errors)
+                + "；请回正式 UI 恢复工作坐标偏移",
+            )
+            return
+        if checkpoint.phase != PHASE_STABLE:
+            self._set_coordinate_gate(
+                False,
+                "共享检查点仍为 motion_in_progress；请先回正式 UI 采用当前坐标，"
+                "普通调试步进不得绕过",
+            )
+            return
+        if not checkpoint_matches_states(
+            checkpoint,
+            states,
+            tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+        ):
+            self._set_coordinate_gate(
+                False,
+                "当前坐标与最后稳定点不同但编码器偏移连续；"
+                "请先回正式 UI 人工确认当前坐标",
+            )
+            return
+        initialization = (
+            "；本次 EtherCAT 自动初始化后已重新通过完整坐标核对"
+            if self.ethercat_reinitialized_on_connect
+            else ""
+        )
+        self._set_coordinate_gate(
+            True,
+            f"共享稳定检查点 #{checkpoint.sequence} 与当前三轴一致"
+            + initialization,
+        )
+
+    def _mark_debug_motion_started(self, reason: str) -> None:
+        if self.controller_info is None:
+            raise SafetyError("缺少当前控制器身份，不能写入调试运动标记")
+        checkpoint = self.coordinate_store.load()
+        if checkpoint is None:
+            raise SafetyError("没有共享坐标检查点，拒绝调试运动")
+        errors = checkpoint_compatibility_errors(
+            checkpoint,
+            self.controller_info,
+            self.config.axis_config,
+        )
+        if errors:
+            raise SafetyError("共享坐标检查点不兼容：" + "；".join(errors))
+        marked = self.coordinate_store.mark_motion_started(reason)
+        self.coordinate_checkpoint = marked
+        self._coordinate_motion_marked = True
+        self._set_coordinate_gate(
+            False,
+            f"调试运动事务已标记为 motion_in_progress，序号 {marked.sequence}",
+        )
+
+    def _recover_coordinate_journal_after_debug_task(self, reason: str) -> None:
+        if not self._coordinate_motion_marked:
+            return
+        self._coordinate_motion_marked = False
+        checkpoint = self.coordinate_checkpoint
+        if (
+            checkpoint is None
+            or self.controller_info is None
+            or not self.controller.connected
+        ):
+            self._set_coordinate_gate(
+                False,
+                "调试任务结束后缺少控制器或检查点，保留 motion_in_progress",
+            )
+            return
+        try:
+            states, drive_positions = capture_stable_coordinates(
+                self.controller,
+                self.config.axes,
+                tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+            )
+            continuity_errors = coordinate_offset_continuity_errors(
+                checkpoint,
+                states,
+                drive_positions,
+                tolerance_counts=COORDINATE_TOLERANCE_COUNTS,
+            )
+            if continuity_errors:
+                raise SafetyError(
+                    "控制器/驱动编码器偏移不连续："
+                    + "；".join(continuity_errors)
+                )
+            saved = self.coordinate_store.save_stable(
+                controller_info=self.controller_info,
+                states=states,
+                axis_configs=self.config.axis_config,
+                drive_actual_positions=drive_positions,
+                origin_defined=checkpoint.origin_defined,
+                reason=reason,
+            )
+        except Exception as exc:
+            self._set_coordinate_gate(
+                False,
+                "调试任务结束后未能建立稳定检查点，保留 motion_in_progress："
+                + str(exc)
+                + "；请回正式 UI 处理坐标",
+            )
+            return
+        self.coordinate_checkpoint = saved
+        self._set_coordinate_gate(
+            True,
+            f"调试任务结束后已保存共享稳定检查点 #{saved.sequence}",
+        )
 
     def _disconnect(self) -> None:
         if self.task is not None and self.task.running:
@@ -317,8 +537,17 @@ class SafeJogUI:
                 for error in errors:
                     self._log(f"断开清理警告：{error}")
             self.controller.disconnect()
+            self.controller_info = None
+            self.coordinate_checkpoint = None
+            self.coordinate_journal_ready = False
+            self.coordinate_gate_reason = "控制器已断开"
+            self._coordinate_motion_marked = False
+            self.ethercat_reinitialized_on_connect = False
             self.connection_status.set("未连接")
             self.phase.set("等待连接")
+            self.coordinate_guard_status.set(
+                "坐标事务：控制器已断开；普通调试步进已锁定"
+            )
             self.armed.set(False)
             self.e952_escape.set(False)
             self._axis_selected()
@@ -342,6 +571,15 @@ class SafeJogUI:
             step = abs(self._float(self.step, "步幅"))
             speed = self._float(self.speed, "速度")
             escape_mode = bool(self.e952_escape.get())
+            if not escape_mode and not self.coordinate_journal_ready:
+                raise SafetyError(
+                    "普通调试步进已被共享坐标事务锁定："
+                    + self.coordinate_gate_reason
+                )
+            if escape_mode and self.coordinate_checkpoint is None:
+                raise SafetyError(
+                    "缺少共享坐标检查点，不能在无运动日志的情况下执行 E952 脱离"
+                )
             request = JogRequest(
                 axis=axis,
                 distance=float(sign) * step,
@@ -383,6 +621,9 @@ class SafeJogUI:
             if not confirmed:
                 return
 
+            self._mark_debug_motion_started(
+                f"debug jog axis {axis}: {direction} Δ={request.distance:g} counts"
+            )
             self.task = GuardedJogTask(
                 self.controller,
                 request,
@@ -398,6 +639,12 @@ class SafeJogUI:
             )
             self.task.start()
         except Exception as exc:
+            self.task = None
+            if self.controller.connected and self._coordinate_motion_marked:
+                self._recover_coordinate_journal_after_debug_task(
+                    "debug jog failed to start"
+                )
+            self._set_motion_buttons(True)
             self._report_error("无法启动步进", exc)
 
     def _software_stop_all(self) -> None:
@@ -490,6 +737,11 @@ class SafeJogUI:
             report_description = f"调试记录：{report_path}；SHA-256 {digest}"
         except Exception as exc:
             self._log(f"调试记录保存失败：{exc}")
+        self._recover_coordinate_journal_after_debug_task(
+            "debug jog finished safely"
+            if result.succeeded
+            else "debug jog stopped/failed after safe cleanup"
+        )
         if result.succeeded:
             self.phase.set("完成并已禁用")
             movement = result.movement_axis
@@ -558,11 +810,17 @@ class SafeJogUI:
         return path, hashlib.sha256(data).hexdigest().upper()
 
     def _set_motion_buttons(self, enabled: bool) -> None:
-        positive_state = tk.NORMAL if enabled else tk.DISABLED
         axis = self._selected_axis()
         axis_config = self.config.axis_config[axis]
         escape_active = self.e952_escape.get() and axis == 2
-        negative_state = tk.DISABLED if not enabled or escape_active else tk.NORMAL
+        positive_allowed = enabled and (
+            self.coordinate_journal_ready or escape_active
+        )
+        negative_allowed = (
+            enabled and self.coordinate_journal_ready and not escape_active
+        )
+        positive_state = tk.NORMAL if positive_allowed else tk.DISABLED
+        negative_state = tk.NORMAL if negative_allowed else tk.DISABLED
         self.negative_button.configure(
             state=negative_state,
             text=f"执行 {axis_config.direction_label(-1)} 步进",
