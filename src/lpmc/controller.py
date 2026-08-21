@@ -4,7 +4,6 @@ import math
 import threading
 import time
 from pathlib import Path
-from types import TracebackType
 from typing import Iterable
 
 from .errors import ConfigurationError, NotConnectedError, SafetyError, ZMotionApiError
@@ -18,7 +17,6 @@ from .models import (
     ControllerInfo,
     DriveNodeState,
     SdoType,
-    SystemSpecification,
     TorqueAxisConfiguration,
     TorqueReading,
 )
@@ -63,26 +61,10 @@ class ZMotionController:
                 self._native.close_library()
                 self._native = None
 
-    def __enter__(self) -> "ZMotionController":
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        self.close()
-
     def controller_info(self) -> ControllerInfo:
         with self._lock:
             native, handle = self._connection()
             return native.get_controller_info(handle)
-
-    def system_specification(self) -> SystemSpecification:
-        with self._lock:
-            native, handle = self._connection()
-            return native.get_system_specification(handle)
 
     def read_bus_state(self, slot: int = 0, expected_nodes: int | None = None) -> BusState:
         if slot < 0:
@@ -128,13 +110,6 @@ class ZMotionController:
                 initialization_error=initialization_error,
                 node_count_error=node_count_error,
             )
-
-    def read_bus_node(self, node: int, slot: int = 0) -> BusNodeState:
-        if slot < 0 or node < 0:
-            raise ConfigurationError("Bus slot and node must be non-negative")
-        with self._lock:
-            native, handle = self._connection()
-            return self._read_bus_node(native, handle, slot, node)
 
     def stop_bus(self, slot: int = 0) -> str:
         if slot < 0:
@@ -491,41 +466,6 @@ class ZMotionController:
             native.set_float("ZAux_Direct_SetAccel", handle, axis, parameters.acceleration)
             native.set_float("ZAux_Direct_SetDecel", handle, axis, parameters.deceleration)
 
-    def configure_position_axis(
-        self,
-        axis: int,
-        *,
-        units: float,
-        speed: float,
-        acceleration: float,
-        deceleration: float,
-        axis_address: int | None = None,
-        drive_profile: int | None = None,
-        fast_deceleration: float | None = None,
-    ) -> None:
-        axis = self._axis(axis)
-        _positive("units", units)
-        _positive("speed", speed)
-        _positive("acceleration", acceleration)
-        _positive("deceleration", deceleration)
-        if fast_deceleration is not None:
-            _positive("fast_deceleration", fast_deceleration)
-
-        with self._lock:
-            native, handle = self._connection()
-            self._require_disabled(native, handle, axis)
-            if axis_address is not None:
-                native.set_int("ZAux_Direct_SetAxisAddress", handle, axis, int(axis_address))
-            if drive_profile is not None:
-                native.set_parameter(handle, "DRIVE_PROFILE", axis, float(drive_profile))
-            native.set_int("ZAux_Direct_SetAtype", handle, axis, int(AxisType.ETHERCAT_CSP))
-            native.set_float("ZAux_Direct_SetUnits", handle, axis, units)
-            native.set_float("ZAux_Direct_SetSpeed", handle, axis, speed)
-            native.set_float("ZAux_Direct_SetAccel", handle, axis, acceleration)
-            native.set_float("ZAux_Direct_SetDecel", handle, axis, deceleration)
-            if fast_deceleration is not None:
-                native.set_float("ZAux_Direct_SetFastDec", handle, axis, fast_deceleration)
-
     def move_absolute(
         self,
         axis: int,
@@ -534,42 +474,24 @@ class ZMotionController:
         soft_limit_min: float,
         soft_limit_max: float,
     ) -> None:
-        self.move_absolute_multi(
-            [axis],
-            [position],
-            soft_limits=[(soft_limit_min, soft_limit_max)],
-        )
-
-    def move_absolute_multi(
-        self,
-        axes: Iterable[int],
-        positions: Iterable[float],
-        *,
-        soft_limits: Iterable[tuple[float, float]],
-    ) -> None:
-        axis_list = [self._axis(axis) for axis in axes]
-        position_list = [float(value) for value in positions]
-        limit_list = [(float(low), float(high)) for low, high in soft_limits]
-        if not axis_list or not (len(axis_list) == len(position_list) == len(limit_list)):
-            raise ConfigurationError("axes, positions, and soft_limits must have the same non-zero length")
-        if len(set(axis_list)) != len(axis_list):
-            raise ConfigurationError("Each axis can only appear once in a multi-axis movement")
-
+        axis = self._axis(axis)
+        position = float(position)
+        low = float(soft_limit_min)
+        high = float(soft_limit_max)
+        if low >= high:
+            raise ConfigurationError("Soft limit minimum must be below maximum")
         with self._lock:
             native, handle = self._connection()
-            for axis, position, (low, high) in zip(axis_list, position_list, limit_list, strict=True):
-                if low >= high:
-                    raise ConfigurationError(f"Axis {axis} soft limit minimum must be below maximum")
-                if not low <= position <= high:
-                    raise SafetyError(
-                        f"Axis {axis} target {position} is outside explicit software limits [{low}, {high}]"
-                    )
-                axis_type = native.get_int("ZAux_Direct_GetAtype", handle, axis)
-                if axis_type != int(AxisType.ETHERCAT_CSP):
-                    raise SafetyError(f"Axis {axis} must be in CSP mode (ATYPE 65), got {axis_type}")
-                if not native.get_int("ZAux_Direct_GetAxisEnable", handle, axis):
-                    raise SafetyError(f"Axis {axis} is not enabled")
-            native.move_absolute(handle, axis_list, position_list)
+            if not low <= position <= high:
+                raise SafetyError(
+                    f"Axis {axis} target {position} is outside explicit software limits [{low}, {high}]"
+                )
+            axis_type = native.get_int("ZAux_Direct_GetAtype", handle, axis)
+            if axis_type != int(AxisType.ETHERCAT_CSP):
+                raise SafetyError(f"Axis {axis} must be in CSP mode (ATYPE 65), got {axis_type}")
+            if not native.get_int("ZAux_Direct_GetAxisEnable", handle, axis):
+                raise SafetyError(f"Axis {axis} is not enabled")
+            native.move_absolute(handle, [axis], [position])
 
     def move_relative(
         self,
@@ -710,21 +632,6 @@ class ZMotionController:
             native, handle = self._connection()
             native.cancel_axis(handle, axis, mode)
 
-    def stop_all(self, axes: Iterable[int], mode: int = 2) -> None:
-        for axis in axes:
-            self.stop_axis(axis, mode)
-
-    def read_drive_torque(self, axis: int, rated_torque_nm: float | None = None) -> TorqueReading:
-        axis = self._axis(axis)
-        with self._lock:
-            native, handle = self._connection()
-            raw = native.get_int("ZAux_BusCmd_GetDriveTorque", handle, axis)
-        return TorqueReading(
-            per_mille=raw,
-            percent=raw / 10.0,
-            newton_metre=None if rated_torque_nm is None else raw / 1000.0 * rated_torque_nm,
-        )
-
     def read_drive_torques(
         self,
         axes: Iterable[int],
@@ -785,7 +692,7 @@ class ZMotionController:
         axis: int,
         configuration: TorqueAxisConfiguration,
     ) -> None:
-        """Restore a CST commissioning snapshot while the axis is disabled."""
+        """Restore a CST runtime snapshot while the axis is disabled."""
 
         axis = self._axis(axis)
         with self._lock:

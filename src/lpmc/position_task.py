@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Callable, Iterable
 
 from .controller import ZMotionController
@@ -11,19 +11,19 @@ from .errors import ConfigurationError, SafetyError
 from .models import AxisMotionParameters, AxisState, DriveNodeState
 
 
-MAX_COMMISSIONING_DISTANCE = 100000.0
-MAX_COMMISSIONING_SPEED = 10000.0
-MAX_COMMISSIONING_ACCELERATION = 100000.0
+MAX_POSITION_DISTANCE = 100000.0
+MAX_POSITION_SPEED = 10000.0
+MAX_POSITION_ACCELERATION = 100000.0
 # Formal physical-unit callers may raise the per-request count ceilings only
 # enough to represent the confirmed 4000 counts/mm Z scale at the same physical
-# 50 mm / 5 mm/s / 50 mm/s² limits. Raw commissioning callers retain the older
+# 50 mm / 5 mm/s / 50 mm/s² limits. Raw-count callers retain the conservative
 # defaults above.
 MAX_ABSOLUTE_DISTANCE_COUNTS = 200000.0
 MAX_ABSOLUTE_SPEED_COUNTS_S = 20000.0
 MAX_ABSOLUTE_ACCELERATION_COUNTS_S2 = 200000.0
-MAX_COMMISSIONING_TORQUE_PER_MILLE = 1000
-MAX_COMMISSIONING_HOLD_SECONDS = 30.0
-MAX_COMMISSIONING_TIMEOUT_SECONDS = 300.0
+MAX_POSITION_TORQUE_PER_MILLE = 1000
+MAX_POSITION_HOLD_SECONDS = 30.0
+MAX_POSITION_TIMEOUT_SECONDS = 300.0
 POLL_INTERVAL_SECONDS = 0.05
 
 KNOWN_E952_STANDARD_ERROR = 0x5444
@@ -37,7 +37,7 @@ MAX_E952_ESCAPE_HOLD_SECONDS = 3.0
 
 
 @dataclass(frozen=True, slots=True)
-class JogRequest:
+class PositionMoveRequest:
     axis: int
     distance: float | None = None
     speed: float = 100.0
@@ -50,13 +50,13 @@ class JogRequest:
     soft_limit_max: float | None = None
     target_position: float | None = None
     allow_e952_positive_escape: bool = False
-    max_distance_counts: float = MAX_COMMISSIONING_DISTANCE
-    max_speed_counts_s: float = MAX_COMMISSIONING_SPEED
-    max_acceleration_counts_s2: float = MAX_COMMISSIONING_ACCELERATION
+    max_distance_counts: float = MAX_POSITION_DISTANCE
+    max_speed_counts_s: float = MAX_POSITION_SPEED
+    max_acceleration_counts_s2: float = MAX_POSITION_ACCELERATION
 
     def __post_init__(self) -> None:
         if self.axis not in (0, 1, 2):
-            raise ConfigurationError("Commissioning axis must be 0, 1, or 2")
+            raise ConfigurationError("Position axis must be 0, 1, or 2")
         for name, value, maximum in (
             ("max_distance_counts", self.max_distance_counts, MAX_ABSOLUTE_DISTANCE_COUNTS),
             ("max_speed_counts_s", self.max_speed_counts_s, MAX_ABSOLUTE_SPEED_COUNTS_S),
@@ -77,14 +77,14 @@ class JogRequest:
                 0 < abs(self.distance) <= self.max_distance_counts
             ):
                 raise ConfigurationError(
-                    "Commissioning distance magnitude must be in "
+                    "Position distance magnitude must be in "
                     f"(0, {self.max_distance_counts:g}]"
                 )
         elif self.target_position is None or not math.isfinite(self.target_position):
             raise ConfigurationError("Absolute target position must be finite")
         if not math.isfinite(self.speed) or not 0 < self.speed <= self.max_speed_counts_s:
             raise ConfigurationError(
-                f"Commissioning speed must be in (0, {self.max_speed_counts_s:g}]"
+                f"Position speed must be in (0, {self.max_speed_counts_s:g}]"
             )
         for name, value in (
             ("acceleration", self.acceleration),
@@ -92,28 +92,28 @@ class JogRequest:
         ):
             if not math.isfinite(value) or not 0 < value <= self.max_acceleration_counts_s2:
                 raise ConfigurationError(
-                    f"Commissioning {name} must be in "
+                    f"Position {name} must be in "
                     f"(0, {self.max_acceleration_counts_s2:g}]"
                 )
-        if not 1 <= self.torque_limit_per_mille <= MAX_COMMISSIONING_TORQUE_PER_MILLE:
+        if not 1 <= self.torque_limit_per_mille <= MAX_POSITION_TORQUE_PER_MILLE:
             raise ConfigurationError(
-                "Commissioning torque guard must be in "
-                f"[1, {MAX_COMMISSIONING_TORQUE_PER_MILLE}] per mille"
+                "Position torque guard must be in "
+                f"[1, {MAX_POSITION_TORQUE_PER_MILLE}] per mille"
             )
         if not math.isfinite(self.hold_seconds) or not (
-            0 <= self.hold_seconds <= MAX_COMMISSIONING_HOLD_SECONDS
+            0 <= self.hold_seconds <= MAX_POSITION_HOLD_SECONDS
         ):
             raise ConfigurationError(
-                f"Commissioning hold must be in [0, {MAX_COMMISSIONING_HOLD_SECONDS:g}] seconds"
+                f"Position hold must be in [0, {MAX_POSITION_HOLD_SECONDS:g}] seconds"
             )
         if self.timeout_seconds is not None:
             timeout = float(self.timeout_seconds)
             if not math.isfinite(timeout) or timeout <= 0:
-                raise ConfigurationError("Commissioning timeout must be positive and finite")
-            if timeout > MAX_COMMISSIONING_TIMEOUT_SECONDS:
+                raise ConfigurationError("Position timeout must be positive and finite")
+            if timeout > MAX_POSITION_TIMEOUT_SECONDS:
                 raise ConfigurationError(
-                    "Commissioning timeout must not exceed "
-                    f"{MAX_COMMISSIONING_TIMEOUT_SECONDS:g} seconds"
+                    "Position timeout must not exceed "
+                    f"{MAX_POSITION_TIMEOUT_SECONDS:g} seconds"
                 )
         if self.distance is not None:
             self.timeout_for_distance(self.distance)
@@ -166,21 +166,13 @@ class JogRequest:
                     f"E952 escape hold must not exceed {MAX_E952_ESCAPE_HOLD_SECONDS:g} seconds"
                 )
 
-    @property
-    def effective_timeout_seconds(self) -> float:
-        if self.distance is None:
-            raise ConfigurationError(
-                "Absolute movement timeout is resolved after the guarded preflight"
-            )
-        return self.timeout_for_distance(self.distance)
-
     def timeout_for_distance(self, distance: float) -> float:
         movement = float(distance)
         if not math.isfinite(movement) or not (
             0 < abs(movement) <= self.max_distance_counts
         ):
             raise ConfigurationError(
-                f"Commissioning distance magnitude must be in "
+                f"Position distance magnitude must be in "
                 f"(0, {self.max_distance_counts:g}]"
             )
         minimum_timeout = abs(movement) / self.speed + 2.0
@@ -194,16 +186,16 @@ class JogRequest:
                 f"Timeout {timeout:g} s is too short; use at least {minimum_timeout:g} s "
                 "for this distance and speed"
             )
-        if timeout > MAX_COMMISSIONING_TIMEOUT_SECONDS:
+        if timeout > MAX_POSITION_TIMEOUT_SECONDS:
             raise ConfigurationError(
-                f"Commissioning timeout must not exceed {MAX_COMMISSIONING_TIMEOUT_SECONDS:g} seconds; "
+                f"Position timeout must not exceed {MAX_POSITION_TIMEOUT_SECONDS:g} seconds; "
                 "increase the speed or reduce the distance"
             )
         return timeout
 
 
 @dataclass(frozen=True, slots=True)
-class JogSample:
+class PositionMoveSample:
     phase: str
     elapsed_seconds: float
     axis_state: AxisState
@@ -213,8 +205,8 @@ class JogSample:
 
 
 @dataclass(frozen=True, slots=True)
-class GuardedJogResult:
-    request: JogRequest
+class PositionMoveResult:
+    request: PositionMoveRequest
     completed: bool
     stopped_by_user: bool
     failure: str | None
@@ -242,29 +234,21 @@ class GuardedJogResult:
             and not self.after_axis.enabled
         )
 
-    @property
-    def e952_active_after(self) -> bool:
-        return self.after_drive is not None and is_known_e952_warning(self.after_drive)
-
-    def to_dict(self) -> dict[str, object]:
-        return asdict(self)
-
-
-SampleCallback = Callable[[JogSample], None]
-FinishedCallback = Callable[[GuardedJogResult], None]
+SampleCallback = Callable[[PositionMoveSample], None]
+FinishedCallback = Callable[[PositionMoveResult], None]
 
 
 class _UserStop(RuntimeError):
     pass
 
 
-class GuardedJogTask:
-    """Background wrapper around :func:`execute_guarded_jog`."""
+class PositionMoveTask:
+    """Background wrapper around :func:`execute_position_move`."""
 
     def __init__(
         self,
         controller: ZMotionController,
-        request: JogRequest,
+        request: PositionMoveRequest,
         *,
         on_sample: SampleCallback | None = None,
         on_finished: FinishedCallback | None = None,
@@ -273,7 +257,7 @@ class GuardedJogTask:
         self.request = request
         self.on_sample = on_sample
         self.on_finished = on_finished
-        self.result: GuardedJogResult | None = None
+        self.result: PositionMoveResult | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -283,11 +267,11 @@ class GuardedJogTask:
 
     def start(self) -> None:
         if self.running:
-            raise SafetyError("A guarded jog task is already running")
+            raise SafetyError("A position task is already running")
         self._stop_event.clear()
         self._thread = threading.Thread(
             target=self._run,
-            name=f"lpmc-guarded-jog-axis-{self.request.axis}",
+            name=f"lpmc-position-axis-{self.request.axis}",
             daemon=True,
         )
         self._thread.start()
@@ -301,7 +285,7 @@ class GuardedJogTask:
             thread.join(timeout)
 
     def _run(self) -> None:
-        self.result = execute_guarded_jog(
+        self.result = execute_position_move(
             self.controller,
             self.request,
             stop_event=self._stop_event,
@@ -314,16 +298,16 @@ class GuardedJogTask:
                 pass
 
 
-def execute_guarded_jog(
+def execute_position_move(
     controller: ZMotionController,
-    request: JogRequest,
+    request: PositionMoveRequest,
     *,
     stop_event: threading.Event | None = None,
     on_sample: SampleCallback | None = None,
-) -> GuardedJogResult:
-    """Execute one guarded relative CSP move and always return a diagnostic result.
+) -> PositionMoveResult:
+    """Execute one guarded CSP move and always return a diagnostic result.
 
-    This is a best-effort commissioning guard, not a safety-rated motion function.
+    This is a best-effort PC guard, not a safety-rated motion function.
     Hardware emergency stop, limits, brakes, and mechanical protection remain mandatory.
     """
 
@@ -479,7 +463,7 @@ def execute_guarded_jog(
                 movement_drive = drive
                 break
             if time.monotonic() >= move_deadline:
-                raise TimeoutError("Guarded commissioning movement timed out")
+                raise TimeoutError("Guarded position movement timed out")
             stop.wait(POLL_INTERVAL_SECONDS)
 
         hold_deadline = time.monotonic() + request.hold_seconds
@@ -513,7 +497,7 @@ def execute_guarded_jog(
         failure = f"{type(exc).__name__}: {exc}"
     finally:
         if writes_started:
-            cleanup_errors.extend(_cleanup_jog(controller, request.axis, original_parameters))
+            cleanup_errors.extend(_cleanup_position(controller, request.axis, original_parameters))
             try:
                 after_axis = controller.read_axis(request.axis)
             except BaseException as exc:
@@ -541,7 +525,7 @@ def execute_guarded_jog(
                     "Cleanup complete",
                 )
 
-    return GuardedJogResult(
+    return PositionMoveResult(
         request=request,
         completed=completed,
         stopped_by_user=stopped_by_user,
@@ -592,7 +576,7 @@ def force_safe_stop(
 
 def _preflight(
     controller: ZMotionController,
-    request: JogRequest,
+    request: PositionMoveRequest,
 ) -> tuple[AxisState, DriveNodeState, AxisMotionParameters]:
     bus = controller.read_bus_state(slot=0, expected_nodes=3)
     if bus.node_count != 3:
@@ -643,7 +627,7 @@ def _preflight(
                 f"[{request.soft_limit_min:g}, {request.soft_limit_max:g}]"
             )
     if controller.master_enabled():
-        raise SafetyError("WDOG must start at 0 for commissioning")
+        raise SafetyError("WDOG must start at 0 for position motion")
 
     drive = controller.read_drive_node(request.axis)
     _require_drive_healthy(
@@ -659,7 +643,7 @@ def _preflight(
     parameters = controller.read_axis_motion_parameters(request.axis)
     if not math.isclose(parameters.units, 1.0, rel_tol=0.0, abs_tol=1e-6):
         raise SafetyError(
-            f"Axis {request.axis} UNITS must remain 1 for count-based commissioning, "
+            f"Axis {request.axis} UNITS must remain 1 for count-based position motion, "
             f"got {parameters.units:g}"
         )
     return state, drive, parameters
@@ -667,7 +651,7 @@ def _preflight(
 
 def _read_checked_sample(
     controller: ZMotionController,
-    request: JogRequest,
+    request: PositionMoveRequest,
     *,
     start_feedback: float,
     maximum_displacement: float,
@@ -739,7 +723,7 @@ def _require_drive_healthy(
         )
 
 
-def _cleanup_jog(
+def _cleanup_position(
     controller: ZMotionController,
     axis: int,
     original_parameters: AxisMotionParameters | None,
@@ -780,7 +764,7 @@ def _emit_sample(
         return
     try:
         callback(
-            JogSample(
+            PositionMoveSample(
                 phase=phase,
                 elapsed_seconds=time.monotonic() - started,
                 axis_state=state,

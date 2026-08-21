@@ -8,14 +8,13 @@ controller_model = "ECI3428"
 servo_drive_model = "SV630NS2R8I"
 servo_drive_count = 3
 
-# 铭牌确认：三个电机的额定转矩均为 1.27 N·m。
+# 三个电机的额定转矩均为 1.27 N·m。
 [hardware.motor]
 rated_torque_nm = 1.27
 count = 3
 
 [ethercat]
-# 控制型 UI/写操作例程连接后按需执行安全、幂等的总线初始化。
-# 只读诊断和备份例程不会自动写入设备。
+# 正式 UI 连接后按需执行安全、幂等的总线准备。
 auto_initialize_on_control_connect = true
 slot = 0
 expected_node_count = 3
@@ -40,8 +39,7 @@ max_speed_mm_per_second = 5.0
 max_acceleration_mm_per_second2 = 50.0
 
 [torque_defaults]
-# 2026-07-17：X 轴 10% 已确认命令和实际转矩均到达，但仅位移约 0.095 mm。
-# 以下是可编辑的恒力矩 CST 调试启动值，不是安全硬上限；程序仍保留 100% 转矩、
+# 以下是可编辑的恒力矩 CST 默认值，不是安全硬上限；程序仍保留 100% 转矩、
 # 50 mm 位移、20 mm/s 速度、30 s 目标保持和 30 s 单段曲线的独立硬限制。
 target_percent = 20.0
 max_actual_percent = 50.0
@@ -53,8 +51,7 @@ hold_seconds = 8.0
 max_displacement_mm = 5.0
 max_speed_mm_per_second = 20.0
 
-# 2026-07-16 实机确认 X/Y 为 2000 counts/mm；2026-07-29 用户进一步确认
-# Z 轴为 4000 counts/mm。所有物理量必须逐轴换算，不再假设三轴比例相同。
+# X/Y 为 2000 counts/mm，Z 为 4000 counts/mm。所有物理量必须逐轴换算。
 #   轴0正向 = X+，轴1正向 = Y+，轴2正向 = Z+
 #   0x6091:02 三轴均读回 10000，即每电机转的外部位置指令计数。
 # 控制器 UNITS 保持 1；毫米换算只在上位机软件中进行。

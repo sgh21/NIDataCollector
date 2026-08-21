@@ -5,14 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "load-platform-motion-control"
 version = "0.1.0"
-description = "Python SDK and diagnostic UI for a ZMotion ECI3428 three-axis platform"
+description = "Production UI for a ZMotion ECI3428 three-axis load platform"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 
 [project.scripts]
 lpmc-ui = "lpmc.ui:main"
-lpmc-debug-ui = "lpmc.debug_ui:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

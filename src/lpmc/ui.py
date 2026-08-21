@@ -8,7 +8,12 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from tkinter import messagebox, ttk
 
-from .commissioning import GuardedJogResult, GuardedJogTask, JogRequest, force_safe_stop
+from .position_task import (
+    PositionMoveRequest,
+    PositionMoveResult,
+    PositionMoveTask,
+    force_safe_stop,
+)
 from .config import AxisConfig, MachineConfig
 from .controller import ZMotionController
 from .coordinates import (
@@ -36,7 +41,7 @@ from .errors import SafetyError, ZMotionError
 from .ethercat import ensure_ethercat_ready
 from .models import AxisState, ControllerInfo
 from .realtime import TorqueFrame, TorqueSampler, symmetric_plot_scale
-from .torque_commissioning import TorqueTestRequest, TorqueTestResult, TorqueTestTask
+from .torque_task import ConstantTorqueRequest, ConstantTorqueResult, ConstantTorqueTask
 from .ui_units import convert_linear_texts, convert_torque_text
 
 
@@ -287,8 +292,8 @@ class MotionControlUI:
         except Exception as exc:
             self._coordinate_load_error = str(exc)
         self.sampler: TorqueSampler | None = None
-        self.jog_task: GuardedJogTask | None = None
-        self.torque_task: TorqueTestTask | None = None
+        self.position_task: PositionMoveTask | None = None
+        self.torque_task: ConstantTorqueTask | None = None
         self.events: SimpleQueue[tuple[str, object]] = SimpleQueue()
         self._next_status_refresh = 0.0
         self._last_sampler_error = ""
@@ -387,7 +392,7 @@ class MotionControlUI:
         self.root.after(PLOT_RENDER_MS, self._poll_ui)
 
     def _build(self, axis_values: list[str]) -> None:
-        self.root.title("三轴平台控制与力矩调试 - ECI3428 / SV630N")
+        self.root.title("三轴平台运动控制 - ECI3428 / SV630N")
         self.root.geometry("1500x1000")
         self.root.minsize(1180, 850)
 
@@ -450,7 +455,7 @@ class MotionControlUI:
         centre = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
         centre.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
         status_frame = ttk.LabelFrame(centre, text="三轴状态", padding=5)
-        controls = ttk.LabelFrame(centre, text="安全调试控制", padding=5)
+        controls = ttk.LabelFrame(centre, text="安全运动控制", padding=5)
         centre.add(status_frame, weight=3)
         centre.add(controls, weight=4)
         self._build_status(status_frame)
@@ -612,7 +617,7 @@ class MotionControlUI:
         ttk.Checkbutton(
             coordinates,
             text=(
-                "偏移恢复确认：运动中断和调试期间 ECI3428/三台驱动器均未断电或重启"
+                "偏移恢复确认：运动中断和外部操作期间 ECI3428/三台驱动器均未断电或重启"
             ),
             variable=self.coordinate_offset_repair_confirmed,
             command=self._update_task_controls,
@@ -1283,9 +1288,9 @@ class MotionControlUI:
         else:
             self._log(f"已保存稳定坐标检查点 #{checkpoint.sequence}：{reason}")
 
-    def _launch_jog_task(
+    def _launch_position_task(
         self,
-        request: JogRequest,
+        request: PositionMoveRequest,
         *,
         operation_text: str,
         log_text: str,
@@ -1293,16 +1298,16 @@ class MotionControlUI:
     ) -> None:
         self._mark_coordinate_motion_started(checkpoint_reason)
         try:
-            self.jog_task = GuardedJogTask(
+            self.position_task = PositionMoveTask(
                 self.controller,
                 request,
-                on_sample=lambda sample: self.events.put(("jog_sample", sample)),
-                on_finished=lambda result: self.events.put(("jog_finished", result)),
+                on_sample=lambda sample: self.events.put(("position_sample", sample)),
+                on_finished=lambda result: self.events.put(("position_finished", result)),
             )
             self._update_task_controls()
-            self.jog_task.start()
+            self.position_task.start()
         except Exception:
-            self.jog_task = None
+            self.position_task = None
             self._recover_stable_checkpoint_after_task("position task failed to start")
             self._update_task_controls()
             raise
@@ -1595,7 +1600,7 @@ class MotionControlUI:
             self._require_connected()
             if not self.coordinate_offset_repair_confirmed.get():
                 raise SafetyError(
-                    "必须确认运动中断和调试期间控制器/三台驱动器均未断电或重启"
+                    "必须确认运动中断和外部操作期间控制器/三台驱动器均未断电或重启"
                 )
             checkpoint = self.coordinate_store.load()
             if (
@@ -1862,7 +1867,7 @@ class MotionControlUI:
             margin = max(COORDINATE_TOLERANCE_COUNTS, abs(distance) * 0.001)
             low = min(state.command_position, 0.0) - margin
             high = max(state.command_position, 0.0) + margin
-            request = JogRequest(
+            request = PositionMoveRequest(
                 axis=axis,
                 target_position=0.0,
                 speed=speed,
@@ -1899,7 +1904,7 @@ class MotionControlUI:
             if not confirmed:
                 self._log("用户取消回工作原点")
                 return
-            self._launch_jog_task(
+            self._launch_position_task(
                 request,
                 operation_text=f"轴 {axis} 正在回工作原点",
                 log_text=(
@@ -1909,7 +1914,7 @@ class MotionControlUI:
                 checkpoint_reason=f"return axis {axis} to work origin",
             )
         except Exception as exc:
-            self.jog_task = None
+            self.position_task = None
             self._update_task_controls()
             self._report_error("启动回工作原点失败", exc)
 
@@ -2079,7 +2084,7 @@ class MotionControlUI:
                 if value <= 0:
                     raise ValueError("相对步幅必须输入正数，方向由正/负按钮选择")
                 distance = direction * value
-                request = JogRequest(distance=distance, **common)
+                request = PositionMoveRequest(distance=distance, **common)
                 direction_label = config.direction_label(direction)
                 confirmation = (
                     f"轴：{axis} - {config.name}\n"
@@ -2107,7 +2112,7 @@ class MotionControlUI:
                     low, high = mm_to_counts(low, cpm), mm_to_counts(high, cpm)
                 if low >= high:
                     raise ValueError("软件最小位置必须小于最大位置")
-                request = JogRequest(
+                request = PositionMoveRequest(
                     target_position=value,
                     soft_limit_min=low,
                     soft_limit_max=high,
@@ -2132,20 +2137,20 @@ class MotionControlUI:
             if not confirmed:
                 self._log("用户取消了位置任务")
                 return
-            self._launch_jog_task(
+            self._launch_position_task(
                 request,
                 operation_text=f"轴 {axis} 位置任务运行中",
                 log_text=f"启动轴 {axis}/{config.name} 位置任务：{log_description}",
                 checkpoint_reason=f"position task axis {axis}: {log_description}",
             )
         except Exception as exc:
-            self.jog_task = None
+            self.position_task = None
             self._update_task_controls()
             self._report_error("启动位置任务失败", exc)
 
     def _stop_position(self) -> None:
-        if self.jog_task is not None and self.jog_task.running:
-            self.jog_task.stop()
+        if self.position_task is not None and self.position_task.running:
+            self.position_task.stop()
             self.operation_status.set("正在停止位置任务")
             self._log("已请求停止位置任务")
 
@@ -2190,7 +2195,7 @@ class MotionControlUI:
                 if not allow_vertical:
                     self._log("用户取消了 Z 轴力矩任务")
                     return
-            request = TorqueTestRequest(
+            request = ConstantTorqueRequest(
                 axis=axis,
                 target_per_mille=target_per_mille,
                 max_actual_per_mille=max_actual,
@@ -2236,7 +2241,7 @@ class MotionControlUI:
                 f"constant torque task axis {axis}"
             )
             motion_marked = True
-            self.torque_task = TorqueTestTask(
+            self.torque_task = ConstantTorqueTask(
                 self.controller,
                 request,
                 on_sample=lambda sample: self.events.put(("torque_sample", sample)),
@@ -2409,7 +2414,7 @@ class MotionControlUI:
                 kind, payload = self.events.get_nowait()
             except Empty:
                 return
-            if kind == "jog_sample":
+            if kind == "position_sample":
                 self._upsert_axis_state(payload.axis_state)
                 self._show_task_drive_torque(
                     payload.axis_state.axis,
@@ -2444,8 +2449,8 @@ class MotionControlUI:
                     f"DAC {dac} | 0x6071 {target} | 0x6077 {actual} | 快速API {fast}"
                     f"{hold}{detail}"
                 )
-            elif kind == "jog_finished":
-                self._finish_jog(payload)
+            elif kind == "position_finished":
+                self._finish_position(payload)
             elif kind == "torque_finished":
                 self._finish_torque(payload)
 
@@ -2502,7 +2507,7 @@ class MotionControlUI:
                         f"({reading.percent:+.1f}%, {reading.per_mille:+d}‰)"
                     )
 
-    def _finish_jog(self, result: GuardedJogResult) -> None:
+    def _finish_position(self, result: PositionMoveResult) -> None:
         if result.succeeded:
             movement_text = ""
             if result.before_axis is not None and result.movement_axis is not None:
@@ -2528,11 +2533,11 @@ class MotionControlUI:
             if result.succeeded
             else "position task stopped and cleanup completed"
         )
-        self.jog_task = None
+        self.position_task = None
         self._update_task_controls()
         self._refresh_axes(False)
 
-    def _finish_torque(self, result: TorqueTestResult) -> None:
+    def _finish_torque(self, result: ConstantTorqueResult) -> None:
         if result.succeeded:
             dac = self._format_per_mille(result.target_controller_dac_per_mille)
             target = self._format_per_mille(result.target_drive_target_per_mille)
@@ -2573,8 +2578,8 @@ class MotionControlUI:
         )
 
     def _active_task_axis(self) -> int | None:
-        if self.jog_task is not None:
-            return self.jog_task.request.axis
+        if self.position_task is not None:
+            return self.position_task.request.axis
         if self.torque_task is not None:
             return self.torque_task.request.axis
         return None
@@ -2587,7 +2592,7 @@ class MotionControlUI:
         return f"{number:+.1f}‰" if not number.is_integer() else f"{int(number):+d}‰"
 
     def _stop_tasks(self, *, wait: bool) -> None:
-        tasks = [task for task in (self.jog_task, self.torque_task) if task is not None]
+        tasks = [task for task in (self.position_task, self.torque_task) if task is not None]
         for task in tasks:
             task.stop()
         if wait:
@@ -2617,7 +2622,7 @@ class MotionControlUI:
             self._log(text)
 
     def _require_idle_tasks(self) -> bool:
-        if self.jog_task is not None:
+        if self.position_task is not None:
             self._report_error("任务冲突", ZMotionError("位置任务仍在运行"))
             return False
         if self.torque_task is not None:
@@ -2646,7 +2651,7 @@ class MotionControlUI:
         return False
 
     def _task_active(self) -> bool:
-        return self.jog_task is not None or self.torque_task is not None
+        return self.position_task is not None or self.torque_task is not None
 
     def _update_task_controls(self) -> None:
         if not hasattr(self, "position_negative_button"):
@@ -2752,13 +2757,6 @@ class MotionControlUI:
         if not math.isfinite(value):
             raise ValueError(f"{name} 必须是有限数值")
         return value
-
-    @staticmethod
-    def _int(variable: tk.StringVar, name: str) -> int:
-        text = variable.get().strip()
-        if not text:
-            raise ValueError(f"{name} 不能为空")
-        return int(text, 0)
 
     def _report_error(self, title: str, exc: Exception) -> None:
         self._log(f"{title}：{exc}")

@@ -71,7 +71,7 @@ class TorqueDefaults:
 
 @dataclass(frozen=True, slots=True)
 class PositionLimits:
-    """Physical hard limits shared by the formal UI and physical-unit example."""
+    """Physical hard limits used by the formal UI."""
 
     max_step_mm: float
     max_speed_mm_per_second: float

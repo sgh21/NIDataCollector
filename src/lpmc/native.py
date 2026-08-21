@@ -5,11 +5,10 @@ import os
 import platform
 import struct
 from pathlib import Path
-from types import TracebackType
 from typing import Callable
 
 from .errors import ConfigurationError, ZMotionApiError
-from .models import ControllerInfo, SdoType, SystemSpecification
+from .models import ControllerInfo, SdoType
 
 
 Handle = ctypes.c_void_p
@@ -44,17 +43,6 @@ class NativeLibrary:
             self._dll_search_handle.close()
             self._dll_search_handle = None
 
-    def __enter__(self) -> "NativeLibrary":
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        self.close_library()
-
     def open_eth(self, ip_address: str) -> Handle:
         handle = Handle()
         self._check(
@@ -80,28 +68,6 @@ class NativeLibrary:
             model=_decode(model.value),
             firmware=_decode(firmware.value),
             controller_id=_decode(controller_id.value),
-        )
-
-    def get_system_specification(self, handle: Handle) -> SystemSpecification:
-        max_virtual_axes = ctypes.c_uint16()
-        max_motor_axes = ctypes.c_uint8()
-        io = (ctypes.c_uint8 * 4)()
-        self._check(
-            "ZAux_GetSysSpecification",
-            self._dll.ZAux_GetSysSpecification(
-                handle,
-                ctypes.byref(max_virtual_axes),
-                ctypes.byref(max_motor_axes),
-                io,
-            ),
-        )
-        return SystemSpecification(
-            max_virtual_axes=int(max_virtual_axes.value),
-            max_motor_axes=int(max_motor_axes.value),
-            digital_inputs=int(io[0]),
-            digital_outputs=int(io[1]),
-            analog_inputs=int(io[2]),
-            analog_outputs=int(io[3]),
         )
 
     def get_int(self, function: str, handle: Handle, axis: int) -> int:
@@ -307,16 +273,11 @@ class NativeLibrary:
 
     def _bind_functions(self) -> None:
         c_char_pointer = ctypes.POINTER(ctypes.c_char)
-        c_uint8_pointer = ctypes.POINTER(ctypes.c_uint8)
         bind: Callable[[str, list[object]], None] = self._bind
 
         bind("ZAux_OpenEth", [ctypes.c_char_p, ctypes.POINTER(Handle)])
         bind("ZAux_Close", [Handle])
         bind("ZAux_GetControllerInfo", [Handle, c_char_pointer, c_char_pointer, c_char_pointer])
-        bind(
-            "ZAux_GetSysSpecification",
-            [Handle, ctypes.POINTER(ctypes.c_uint16), c_uint8_pointer, c_uint8_pointer],
-        )
         bind("ZAux_Direct_SetParam", [Handle, ctypes.c_char_p, ctypes.c_int, ctypes.c_float])
         bind("ZAux_Direct_GetParam", [Handle, ctypes.c_char_p, ctypes.c_int, FloatPointer])
         bind("ZAux_BusCmd_GetInitStatus", [Handle, IntPointer])
@@ -364,7 +325,6 @@ class NativeLibrary:
             "ZAux_Direct_SetSpeed",
             "ZAux_Direct_SetAccel",
             "ZAux_Direct_SetDecel",
-            "ZAux_Direct_SetFastDec",
             "ZAux_Direct_SetDpos",
             "ZAux_Direct_SetMpos",
             "ZAux_Direct_SetDAC",

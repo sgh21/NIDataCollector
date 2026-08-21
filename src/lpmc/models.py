@@ -64,13 +64,6 @@ class DriveNodeState:
     actual_torque_per_mille: int | None = None
     read_errors: tuple[str, ...] = ()
 
-    @property
-    def actual_torque_percent(self) -> float | None:
-        if self.actual_torque_per_mille is None:
-            return None
-        return self.actual_torque_per_mille / 10.0
-
-
 class SdoType(IntEnum):
     BOOL = 1
     INT8 = 2
@@ -89,16 +82,6 @@ class ControllerInfo:
 
 
 @dataclass(frozen=True, slots=True)
-class SystemSpecification:
-    max_virtual_axes: int
-    max_motor_axes: int
-    digital_inputs: int
-    digital_outputs: int
-    analog_inputs: int
-    analog_outputs: int
-
-
-@dataclass(frozen=True, slots=True)
 class TorqueReading:
     per_mille: int
     percent: float
@@ -107,7 +90,7 @@ class TorqueReading:
 
 @dataclass(frozen=True, slots=True)
 class TorqueAxisConfiguration:
-    """Runtime values changed while an axis is temporarily commissioned in CST."""
+    """Runtime values changed while an axis is temporarily operated in CST."""
 
     axis_type: int
     drive_profile: int

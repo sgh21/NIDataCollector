@@ -10,5 +10,3 @@ build/
 dist/
 tmp/
 backups/runtime/
-doc/PC手册例程源码/
-vendor/zmotion/tools/

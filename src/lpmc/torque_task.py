@@ -10,10 +10,8 @@ from .controller import ZMotionController
 from .conversion import (
     motor_rpm_from_command_speed,
     sv630n_profile_velocity_raw_from_command_speed,
-    torque_nm_to_per_mille,
     torque_per_mille_to_nm,
     torque_per_mille_to_percent,
-    torque_percent_to_per_mille,
 )
 from .errors import ConfigurationError, SafetyError
 from .models import AxisState, DriveNodeState, TorqueAxisConfiguration
@@ -39,7 +37,7 @@ COMMAND_READBACK_TOLERANCE_PER_MILLE = 2.0
 
 
 @dataclass(frozen=True, slots=True)
-class TorqueTestRequest:
+class ConstantTorqueRequest:
     axis: int
     target_per_mille: int
     max_actual_per_mille: int
@@ -57,7 +55,7 @@ class TorqueTestRequest:
 
     def __post_init__(self) -> None:
         if self.axis not in (0, 1, 2):
-            raise ConfigurationError("Torque commissioning axis must be 0, 1, or 2")
+            raise ConfigurationError("Constant-torque axis must be 0, 1, or 2")
         if self.axis == 2 and not self.allow_vertical_axis:
             raise SafetyError("Axis 2 is vertical; explicit allow_vertical_axis=True is required")
         if not 0 < abs(int(self.target_per_mille)) <= MAX_TARGET_PER_MILLE:
@@ -173,25 +171,6 @@ class TorqueTestRequest:
             self.command_counts_per_motor_revolution,
         )
 
-    @classmethod
-    def from_percent(cls, *, percent: float, **kwargs: object) -> "TorqueTestRequest":
-        return cls(target_per_mille=torque_percent_to_per_mille(percent), **kwargs)
-
-    @classmethod
-    def from_newton_metre(
-        cls,
-        *,
-        torque_nm: float,
-        rated_torque_nm: float,
-        **kwargs: object,
-    ) -> "TorqueTestRequest":
-        return cls(
-            target_per_mille=torque_nm_to_per_mille(torque_nm, rated_torque_nm),
-            rated_torque_nm=rated_torque_nm,
-            **kwargs,
-        )
-
-
 @dataclass(frozen=True, slots=True)
 class SmoothTorqueUpdate:
     command_per_mille: int
@@ -241,7 +220,7 @@ class SmoothTorqueProfile:
 
 
 @dataclass(frozen=True, slots=True)
-class TorqueTestSample:
+class ConstantTorqueSample:
     phase: str
     elapsed_seconds: float
     commanded_per_mille: int
@@ -258,8 +237,8 @@ class TorqueTestSample:
 
 
 @dataclass(frozen=True, slots=True)
-class TorqueTestResult:
-    request: TorqueTestRequest
+class ConstantTorqueResult:
+    request: ConstantTorqueRequest
     completed: bool
     stopped_by_user: bool
     failure: str | None
@@ -305,19 +284,19 @@ class TorqueTestResult:
         )
 
 
-TorqueSampleCallback = Callable[[TorqueTestSample], None]
-TorqueFinishedCallback = Callable[[TorqueTestResult], None]
+TorqueSampleCallback = Callable[[ConstantTorqueSample], None]
+TorqueFinishedCallback = Callable[[ConstantTorqueResult], None]
 
 
 class _UserStop(RuntimeError):
     pass
 
 
-class TorqueTestTask:
+class ConstantTorqueTask:
     def __init__(
         self,
         controller: ZMotionController,
-        request: TorqueTestRequest,
+        request: ConstantTorqueRequest,
         *,
         on_sample: TorqueSampleCallback | None = None,
         on_finished: TorqueFinishedCallback | None = None,
@@ -326,7 +305,7 @@ class TorqueTestTask:
         self.request = request
         self.on_sample = on_sample
         self.on_finished = on_finished
-        self.result: TorqueTestResult | None = None
+        self.result: ConstantTorqueResult | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -354,7 +333,7 @@ class TorqueTestTask:
             thread.join(timeout)
 
     def _run(self) -> None:
-        self.result = execute_guarded_torque(
+        self.result = execute_constant_torque(
             self.controller,
             self.request,
             stop_event=self._stop_event,
@@ -367,13 +346,13 @@ class TorqueTestTask:
                 pass
 
 
-def execute_guarded_torque(
+def execute_constant_torque(
     controller: ZMotionController,
-    request: TorqueTestRequest,
+    request: ConstantTorqueRequest,
     *,
     stop_event: threading.Event | None = None,
     on_sample: TorqueSampleCallback | None = None,
-) -> TorqueTestResult:
+) -> ConstantTorqueResult:
     """Run a single-axis constant-torque CST task with guarded cleanup.
 
     This PC-side guard is not safety-rated. Emergency stop, hard limits, brakes,
@@ -724,7 +703,7 @@ def execute_guarded_torque(
             if final_master:
                 cleanup_errors.append("unsafe final state: WDOG remains enabled")
 
-    return TorqueTestResult(
+    return ConstantTorqueResult(
         request=request,
         completed=completed,
         stopped_by_user=stopped_by_user,
@@ -755,7 +734,7 @@ def execute_guarded_torque(
 
 def _preflight(
     controller: ZMotionController,
-    request: TorqueTestRequest,
+    request: ConstantTorqueRequest,
 ) -> tuple[AxisState, TorqueAxisConfiguration]:
     bus = controller.read_bus_state(slot=0, expected_nodes=3)
     if bus.node_count != 3:
@@ -771,7 +750,7 @@ def _preflight(
     if enabled:
         raise SafetyError(f"All axes must start disabled; enabled axes: {enabled}")
     if controller.master_enabled():
-        raise SafetyError("WDOG must start at 0 for torque commissioning")
+        raise SafetyError("WDOG must start at 0 for constant-torque motion")
     for state in axes:
         if state.axis_type != 65 or state.axis_address != state.axis + 1 or state.drive_profile != 30:
             raise SafetyError(
@@ -795,7 +774,7 @@ def _preflight(
 
 def _checked_sample(
     controller: ZMotionController,
-    request: TorqueTestRequest,
+    request: ConstantTorqueRequest,
     start_position: float,
     *,
     require_cst_mode: bool = True,
@@ -923,7 +902,7 @@ def _emit(
         return
     try:
         callback(
-            TorqueTestSample(
+            ConstantTorqueSample(
                 phase=phase,
                 elapsed_seconds=time.monotonic() - started,
                 commanded_per_mille=command,

@@ -31,61 +31,6 @@ def symmetric_plot_scale(values: Iterable[float], *, minimum: float) -> float:
     return max(float(minimum), max(finite, default=0.0) * 1.2)
 
 
-def torque_plot_scale(values: Iterable[float], *, minimum_nm: float = 0.005) -> float:
-    """Return a symmetric chart scale that still reveals small SV630N changes."""
-    return symmetric_plot_scale(values, minimum=minimum_nm)
-
-
-class AccelerationEstimator:
-    """Derive acceleration from supplied speed samples with a low-pass filter.
-
-    This generic helper remains public for callers that already have a suitable
-    speed signal.  The UI sampler intentionally does not feed raw ECI3428
-    MSPEED into it; PositionMotionEstimator first derives a display speed from
-    MPOS to reject the old controller's standstill quantization.
-    """
-
-    def __init__(self, *, alpha: float = 0.25) -> None:
-        if not 0.0 < float(alpha) <= 1.0:
-            raise ValueError("Acceleration filter alpha must be in (0, 1]")
-        self.alpha = float(alpha)
-        self._previous: dict[int, tuple[float, float]] = {}
-        self._filtered: dict[int, float] = {}
-
-    def reset(self) -> None:
-        self._previous.clear()
-        self._filtered.clear()
-
-    def update(
-        self,
-        timestamp: float,
-        kinematics: dict[int, AxisKinematics],
-    ) -> dict[int, float]:
-        accelerations: dict[int, float] = {}
-        for axis, feedback in kinematics.items():
-            if not math.isfinite(feedback.feedback_speed):
-                self._previous.pop(axis, None)
-                self._filtered.pop(axis, None)
-                accelerations[axis] = 0.0
-                continue
-            previous = self._previous.get(axis)
-            acceleration = 0.0
-            if previous is not None:
-                previous_timestamp, previous_speed = previous
-                delta_seconds = float(timestamp) - previous_timestamp
-                if delta_seconds > 0.0:
-                    raw = (feedback.feedback_speed - previous_speed) / delta_seconds
-                    old_filtered = self._filtered.get(axis, raw)
-                    acceleration = self.alpha * raw + (1.0 - self.alpha) * old_filtered
-            if not math.isfinite(acceleration):
-                acceleration = 0.0
-            accelerations[axis] = acceleration
-            self._previous[axis] = (float(timestamp), feedback.feedback_speed)
-            if previous is not None:
-                self._filtered[axis] = acceleration
-        return accelerations
-
-
 class PositionMotionEstimator:
     """Estimate display speed and acceleration from a rolling MPOS window.
 
