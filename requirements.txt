@@ -1,5 +1,6 @@
 nidaqmx==1.5.0
 numpy>=2.4
+scipy>=1.17
 pyqtgraph>=0.14
 PySide6>=6.11
 pyserial>=3.5

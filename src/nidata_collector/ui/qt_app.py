@@ -7,6 +7,7 @@ import threading
 import sys
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +22,7 @@ from ..config import (
     ChannelSelection,
     ExceptionRecord,
     ExperimentRecord,
+    ForceSettings,
     FollowupLabel,
     OperatingCondition,
     RunConfiguration,
@@ -52,6 +54,14 @@ from ..hardware.damx8013 import (
     save_temperature_card_config,
     temperature_ntc_settings_from_config,
 )
+from ..hardware.x505a import (
+    ForceReading,
+    X505AClient,
+    X505AConfig,
+    build_force_channel_name,
+    load_x505a_config,
+    save_x505a_config,
+)
 from .startup_config import (
     ChannelSelectionStartupConfig,
     StartupConfig,
@@ -60,6 +70,15 @@ from .startup_config import (
     resolve_startup_path,
     save_channel_defaults,
 )
+from .multi_speed_workflow import (
+    InitialRampConfig,
+    MIN_STAGE_WARMUP_S,
+    MultiSpeedWorkflowConfig,
+    MultiSpeedWorkflowRun,
+    ThermalStageConfig,
+    validate_multi_speed_workflow_config,
+)
+from .plot_resampling import StreamingAntiAliasResampler
 from .standard_workflow import (
     StandardWorkflowConfig,
     StandardWorkflowRun,
@@ -71,16 +90,23 @@ from .standard_workflow import (
 ROOT = Path(__file__).resolve().parents[3]
 STARTUP_CONFIG_PATH = ROOT / "config" / "app_startup.json"
 EVENT_POLL_INTERVAL_MS = 10
-PLOT_REDRAW_INTERVAL_MS = 16
+PLOT_REDRAW_INTERVAL_MS = 33
 STANDARD_WORKFLOW_INTERVAL_MS = 250
+TAG_CAPTURE_INTERVAL_MS = 100
+TAG_CAPTURE_DURATION_S = 60.0
 DISPLAY_MAX_POINTS_PER_CURVE = 4096
 DEFAULT_Y_RANGES = {
-    SignalType.ACCELERATION: (-0.1, 0.1),
+    SignalType.ACCELERATION: (-0.5, 0.5),
     SignalType.TEMPERATURE_NTC: (10.0, 50.0),
     SignalType.TEMPERATURE_RTD: (10.0, 50.0),
+    SignalType.FORCE: (0.0, 10.0),
 }
 TEMPERATURE_SIGNAL_TYPES = (SignalType.TEMPERATURE_NTC, SignalType.TEMPERATURE_RTD)
-PLOT_SIGNAL_TYPES = (SignalType.ACCELERATION, SignalType.TEMPERATURE_NTC)
+PLOT_SIGNAL_TYPES = (
+    SignalType.ACCELERATION,
+    SignalType.TEMPERATURE_NTC,
+    SignalType.FORCE,
+)
 
 
 class DataCollectorQtApp(QtWidgets.QMainWindow):
@@ -100,6 +126,10 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         self.spindle_config_path = resolve_startup_path(
             ROOT,
             self.startup_config.spindle.config_path,
+        )
+        self.x505a_config_path = resolve_startup_path(
+            ROOT,
+            self.startup_config.force.config_path,
         )
         self.channel_rows: list[ChannelRowWidget] = []
         self.channel_metadata_defaults: dict[str, SensorMetadata] = dict(
@@ -126,6 +156,12 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         self.temperature_card_config, self.temperature_card_config_error = (
             self._load_initial_temperature_card_config()
         )
+        self.x505a_config, self.x505a_config_error = self._load_initial_x505a_config()
+        self.force_events: queue.Queue[tuple[str, object]] = queue.Queue()
+        self.force_command_thread: threading.Thread | None = None
+        self.force_command_active = False
+        self.force_command_restore_start_enabled = True
+        self.latest_force_reading: ForceReading | None = None
         self.latest_temperatures: dict[str, float] = {}
         self.latest_ntc_temperatures: dict[str, float] = {}
         self.spindle_config, self.spindle_config_error = self._load_initial_spindle_config()
@@ -142,6 +178,17 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         self.standard_workflow_waiting_for_settle = False
         self.standard_workflow_started_at_local = ""
         self.standard_workflow_finished_at_local = ""
+        self.multi_speed_workflow_run: MultiSpeedWorkflowRun | None = None
+        self.multi_speed_workflow_run_dir: Path | None = None
+        self.multi_speed_workflow_pending_config: MultiSpeedWorkflowConfig | None = None
+        self.multi_speed_workflow_waiting_for_settle = False
+        self.multi_speed_workflow_started_at_local = ""
+        self.multi_speed_workflow_finished_at_local = ""
+        self.thermal_balance_message: QtWidgets.QMessageBox | None = None
+        self.tag_capture_started_at: float | None = None
+        self.tag_capture_dir: Path | None = None
+        self.tag_capture_finishing = False
+        self.tag_capture_duration_s = TAG_CAPTURE_DURATION_S
 
         self._build_ui()
         self._connect_setting_sync()
@@ -149,6 +196,8 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
             self._log(self.startup_config_error)
         if self.temperature_card_config_error:
             self._log(self.temperature_card_config_error)
+        if self.x505a_config_error:
+            self._log(self.x505a_config_error)
         if self.spindle_config_error:
             self._log(self.spindle_config_error)
 
@@ -163,6 +212,10 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         self.standard_workflow_timer = QtCore.QTimer(self)
         self.standard_workflow_timer.timeout.connect(self._poll_standard_workflow)
         self.standard_workflow_timer.setInterval(STANDARD_WORKFLOW_INTERVAL_MS)
+
+        self.tag_capture_timer = QtCore.QTimer(self)
+        self.tag_capture_timer.timeout.connect(self._poll_tag_capture)
+        self.tag_capture_timer.setInterval(TAG_CAPTURE_INTERVAL_MS)
 
         if initial_refresh:
             self.refresh_devices()
@@ -184,6 +237,12 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
             return load_temperature_card_config(self.temperature_card_config_path), ""
         except Exception as exc:
             return Damx8013Config(), f"DAMX-8013 config skipped: {type(exc).__name__}: {exc}"
+
+    def _load_initial_x505a_config(self) -> tuple[X505AConfig, str]:
+        try:
+            return load_x505a_config(self.x505a_config_path), ""
+        except Exception as exc:
+            return X505AConfig(), f"X505A config skipped: {type(exc).__name__}: {exc}"
 
     def _build_ui(self) -> None:
         self.setStyleSheet(
@@ -313,6 +372,7 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         settings_tabs = QtWidgets.QTabWidget()
         self._build_vibration_settings(settings_tabs)
         self._build_temperature_settings(settings_tabs)
+        self._build_force_settings(settings_tabs)
         self._build_spindle_settings(settings_tabs)
         self._build_standard_flow_settings(settings_tabs)
         self._build_record_settings(settings_tabs)
@@ -419,6 +479,93 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         self._add_form_fields(grid, fields)
         tabs.addTab(page, "Temperature")
 
+    def _build_force_settings(self, tabs: QtWidgets.QTabWidget) -> None:
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(10)
+
+        device = self.x505a_config
+        startup = self.startup_config.force
+        grid = QtWidgets.QGridLayout()
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+
+        self.force_port_combo = QtWidgets.QComboBox()
+        self.force_port_combo.setEditable(True)
+        ports = self._available_serial_ports()
+        if device.port and device.port not in ports:
+            ports.append(device.port)
+        self.force_port_combo.addItems(ports)
+        self.force_port_combo.setCurrentText(device.port)
+        self.force_slave_id = self._int_spin(1, 247, device.slave_id)
+        self.force_baudrate = self._int_spin(1200, 2_000_000, device.baudrate)
+        self.force_rate = self._double_spin(
+            0.1,
+            320.0,
+            startup.sample_rate_hz,
+            decimals=3,
+        )
+        self.force_samples = self._int_spin(1, 1_000_000, startup.segment_samples)
+        self.force_seconds = self._double_spin(
+            0.01,
+            86400,
+            startup.segment_seconds,
+            decimals=3,
+        )
+        self.force_plot_window = self._double_spin(
+            1.0,
+            86400,
+            startup.plot_window_s,
+            decimals=3,
+        )
+        self.force_plot_min = self._double_spin(
+            -1_000_000_000,
+            1_000_000_000,
+            startup.plot_min,
+            decimals=3,
+        )
+        self.force_plot_max = self._double_spin(
+            -1_000_000_000,
+            1_000_000_000,
+            startup.plot_max,
+            decimals=3,
+        )
+
+        fields = [
+            ("COM", self.force_port_combo),
+            ("Slave ID", self.force_slave_id),
+            ("Baud", self.force_baudrate),
+            ("Sample rate Hz", self.force_rate),
+            ("Segment samples", self.force_samples),
+            ("Segment seconds", self.force_seconds),
+            ("Plot window s", self.force_plot_window),
+            ("Plot Y min", self.force_plot_min),
+            ("Plot Y max", self.force_plot_max),
+        ]
+        self._add_form_fields(grid, fields)
+        layout.addLayout(grid)
+
+        controls = QtWidgets.QHBoxLayout()
+        self.force_zero_button = QtWidgets.QPushButton("Zero force reading")
+        self.force_zero_button.clicked.connect(self.zero_force_reading)
+        self.force_status_label = QtWidgets.QLabel("Stopped-state command only")
+        self.force_status_label.setObjectName("small")
+        controls.addWidget(self.force_zero_button)
+        controls.addWidget(self.force_status_label)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+
+        note = QtWidgets.QLabel(
+            "Zero writes command 10 only. Weight/digital calibration and restore "
+            "are not available in this UI."
+        )
+        note.setWordWrap(True)
+        note.setObjectName("small")
+        layout.addWidget(note)
+        layout.addStretch(1)
+        tabs.addTab(page, "Force")
+
     def _build_spindle_settings(self, tabs: QtWidgets.QTabWidget) -> None:
         config = self.spindle_config
         startup = self.startup_config.spindle
@@ -492,13 +639,25 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
 
     def _build_standard_flow_settings(self, tabs: QtWidgets.QTabWidget) -> None:
         config = self.startup_config.standard_flow
+        multi_config = self.startup_config.multi_speed_flow
         max_rpm = self.spindle_config.safety.max_rpm
         min_rpm = 1
         page = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(page)
+        page_layout = QtWidgets.QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        content = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(content)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(10)
 
+        self.standard_workflow_tabs = QtWidgets.QTabWidget()
+
+        legacy_page = QtWidgets.QWidget()
+        legacy_layout = QtWidgets.QVBoxLayout(legacy_page)
+        legacy_layout.setContentsMargins(6, 6, 6, 6)
         grid = QtWidgets.QGridLayout()
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
@@ -515,17 +674,123 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
             ("Max hold s", self.standard_max_hold),
         ]
         self._add_form_fields(grid, fields)
-        layout.addLayout(grid)
+        legacy_layout.addLayout(grid)
 
-        controls = QtWidgets.QHBoxLayout()
         self.standard_start_button = QtWidgets.QPushButton("Start Standard Run")
         self.standard_start_button.setObjectName("startButton")
         self.standard_start_button.clicked.connect(self.start_standard_workflow)
+        legacy_layout.addWidget(self.standard_start_button)
+        legacy_layout.addStretch(1)
+        self.standard_workflow_tabs.addTab(legacy_page, "Fixed stepped")
+
+        multi_page = QtWidgets.QWidget()
+        multi_layout = QtWidgets.QVBoxLayout(multi_page)
+        multi_layout.setContentsMargins(6, 6, 6, 6)
+        self.multi_speed_stage_table = QtWidgets.QTableWidget(0, 2)
+        self.multi_speed_stage_table.setHorizontalHeaderLabels(["Target rpm", "Min warm-up min"])
+        self.multi_speed_stage_table.horizontalHeader().setSectionResizeMode(
+            QtWidgets.QHeaderView.Stretch
+        )
+        self.multi_speed_stage_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.multi_speed_stage_table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.multi_speed_stage_table.setMinimumHeight(150)
+        for stage in multi_config.stages:
+            self._add_multi_speed_stage_row(stage.target_rpm, stage.min_warmup_s / 60.0)
+        multi_layout.addWidget(self.multi_speed_stage_table)
+
+        stage_controls = QtWidgets.QHBoxLayout()
+        self.multi_speed_add_button = QtWidgets.QPushButton("Add stage")
+        self.multi_speed_remove_button = QtWidgets.QPushButton("Remove")
+        self.multi_speed_up_button = QtWidgets.QPushButton("Move up")
+        self.multi_speed_down_button = QtWidgets.QPushButton("Move down")
+        self.multi_speed_add_button.clicked.connect(self._add_default_multi_speed_stage)
+        self.multi_speed_remove_button.clicked.connect(self._remove_multi_speed_stage)
+        self.multi_speed_up_button.clicked.connect(lambda: self._move_multi_speed_stage(-1))
+        self.multi_speed_down_button.clicked.connect(lambda: self._move_multi_speed_stage(1))
+        for button in (
+            self.multi_speed_add_button,
+            self.multi_speed_remove_button,
+            self.multi_speed_up_button,
+            self.multi_speed_down_button,
+        ):
+            stage_controls.addWidget(button)
+        stage_controls.addStretch(1)
+        multi_layout.addLayout(stage_controls)
+
+        multi_grid = QtWidgets.QGridLayout()
+        multi_grid.setColumnStretch(1, 1)
+        self.multi_speed_temperature_channel = QtWidgets.QComboBox()
+        self.multi_speed_slope_limit = self._double_spin(
+            0.001,
+            100.0,
+            multi_config.max_abs_slope_deg_c_per_min,
+            decimals=3,
+        )
+        self.multi_speed_slope_limit.setSuffix(" degC/min")
+        self.multi_speed_ramp_start_rpm = self._int_spin(
+            min_rpm,
+            max_rpm,
+            min(max(multi_config.initial_ramp.start_rpm, min_rpm), max_rpm),
+        )
+        self.multi_speed_ramp_step_rpm = self._int_spin(
+            1,
+            max_rpm,
+            min(max(1, multi_config.initial_ramp.step_rpm), max_rpm),
+        )
+        self.multi_speed_ramp_hold = self._double_spin(
+            0.1,
+            86400.0,
+            multi_config.initial_ramp.hold_s,
+            decimals=1,
+        )
+        self.multi_speed_ramp_hold.setSuffix(" s")
+        multi_grid.addWidget(QtWidgets.QLabel("Thermal NTC channel"), 0, 0)
+        multi_grid.addWidget(self.multi_speed_temperature_channel, 0, 1)
+        multi_grid.addWidget(QtWidgets.QLabel("Max |temperature rate|"), 1, 0)
+        multi_grid.addWidget(self.multi_speed_slope_limit, 1, 1)
+        multi_grid.addWidget(QtWidgets.QLabel("Initial ramp start rpm"), 2, 0)
+        multi_grid.addWidget(self.multi_speed_ramp_start_rpm, 2, 1)
+        multi_grid.addWidget(QtWidgets.QLabel("Initial ramp step rpm"), 3, 0)
+        multi_grid.addWidget(self.multi_speed_ramp_step_rpm, 3, 1)
+        multi_grid.addWidget(QtWidgets.QLabel("Transition hold after speed reached"), 4, 0)
+        multi_grid.addWidget(self.multi_speed_ramp_hold, 4, 1)
+        multi_grid.addWidget(
+            QtWidgets.QLabel(
+                f"Trend window {multi_config.thermal_window_s:g}s; "
+                f"capture {multi_config.capture_duration_s:g}s"
+            ),
+            5,
+            0,
+            1,
+            2,
+        )
+        self.multi_speed_ramp_summary = QtWidgets.QLabel()
+        self.multi_speed_ramp_summary.setWordWrap(True)
+        self.multi_speed_ramp_summary.setText(
+            "Each transition countdown starts only after valid actual speed enters "
+            f"the +/-{multi_config.speed_tolerance_rpm:g} rpm tolerance."
+        )
+        multi_grid.addWidget(self.multi_speed_ramp_summary, 6, 0, 1, 2)
+        multi_layout.addLayout(multi_grid)
+        self._refresh_multi_speed_temperature_channels()
+
+        self.multi_speed_start_button = QtWidgets.QPushButton("Start Multi-Speed Thermal Run")
+        self.multi_speed_start_button.setObjectName("startButton")
+        self.multi_speed_start_button.clicked.connect(self.start_multi_speed_workflow)
+        multi_layout.addWidget(self.multi_speed_start_button)
+        self.standard_workflow_tabs.addTab(multi_page, "Multi-speed thermal")
+        layout.addWidget(self.standard_workflow_tabs)
+
+        controls = QtWidgets.QHBoxLayout()
         self.standard_emergency_button = QtWidgets.QPushButton("Emergency Stop")
         self.standard_emergency_button.setObjectName("emergencyButton")
         self.standard_emergency_button.setEnabled(False)
         self.standard_emergency_button.clicked.connect(self.emergency_stop_standard_workflow)
-        controls.addWidget(self.standard_start_button)
+        self.standard_tag_button = QtWidgets.QPushButton("Tag Next 1 Min（埋标签）")
+        self.standard_tag_button.setObjectName("triggerButton")
+        self.standard_tag_button.setEnabled(False)
+        self.standard_tag_button.clicked.connect(self.start_tag_capture)
+        controls.addWidget(self.standard_tag_button)
         controls.addWidget(self.standard_emergency_button)
         controls.addStretch(1)
         layout.addLayout(controls)
@@ -536,9 +801,15 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         self.standard_step_label = QtWidgets.QLabel("--")
         self.standard_target_label = QtWidgets.QLabel("-- rpm")
         self.standard_remaining_label = QtWidgets.QLabel("--")
+        self.standard_warmup_label = QtWidgets.QLabel("--")
+        self.standard_thermal_label = QtWidgets.QLabel("--")
         self.standard_progress = QtWidgets.QProgressBar()
         self.standard_progress.setRange(0, 1000)
         self.standard_progress.setValue(0)
+        self.standard_tag_status_label = QtWidgets.QLabel("Ready")
+        self.standard_tag_progress = QtWidgets.QProgressBar()
+        self.standard_tag_progress.setRange(0, 1000)
+        self.standard_tag_progress.setValue(0)
         status_grid.addWidget(QtWidgets.QLabel("Status"), 0, 0)
         status_grid.addWidget(self.standard_status_label, 0, 1)
         status_grid.addWidget(QtWidgets.QLabel("Step"), 1, 0)
@@ -547,9 +818,18 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         status_grid.addWidget(self.standard_target_label, 2, 1)
         status_grid.addWidget(QtWidgets.QLabel("Remaining"), 3, 0)
         status_grid.addWidget(self.standard_remaining_label, 3, 1)
-        status_grid.addWidget(self.standard_progress, 4, 0, 1, 2)
+        status_grid.addWidget(QtWidgets.QLabel("Warm-up elapsed"), 4, 0)
+        status_grid.addWidget(self.standard_warmup_label, 4, 1)
+        status_grid.addWidget(QtWidgets.QLabel("Thermal trend"), 5, 0)
+        status_grid.addWidget(self.standard_thermal_label, 5, 1)
+        status_grid.addWidget(self.standard_progress, 6, 0, 1, 2)
+        status_grid.addWidget(QtWidgets.QLabel("Tag window"), 7, 0)
+        status_grid.addWidget(self.standard_tag_status_label, 7, 1)
+        status_grid.addWidget(self.standard_tag_progress, 8, 0, 1, 2)
         layout.addLayout(status_grid)
         layout.addStretch(1)
+        scroll.setWidget(content)
+        page_layout.addWidget(scroll)
         tabs.addTab(page, "Standard Flow")
 
     def _build_record_settings(self, tabs: QtWidgets.QTabWidget) -> None:
@@ -696,6 +976,11 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         self.current_temp_label.setAlignment(QtCore.Qt.AlignCenter)
         self.current_temp_label.setMinimumWidth(340)
         self.current_temp_label.setMinimumHeight(48)
+        self.current_force_label = QtWidgets.QLabel("Force --")
+        self.current_force_label.setObjectName("forceBadge")
+        self.current_force_label.setAlignment(QtCore.Qt.AlignCenter)
+        self.current_force_label.setMinimumWidth(220)
+        self.current_force_label.setMinimumHeight(48)
         for spin in (
             self.accel_plot_window,
             self.accel_plot_min,
@@ -723,9 +1008,11 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         toolbar.addWidget(QtWidgets.QLabel("Alert degC"), 0, 8)
         toolbar.addWidget(self.temp_alert_threshold, 0, 9)
         toolbar.addWidget(self.current_temp_label, 1, 8, 1, 2)
+        toolbar.addWidget(self.current_force_label, 2, 8, 1, 4)
         toolbar.setColumnStretch(7, 1)
         layout.addLayout(toolbar)
         self._update_temperature_badge()
+        self._update_force_badge()
 
         tabs = QtWidgets.QTabWidget()
         for signal_type in PLOT_SIGNAL_TYPES:
@@ -821,6 +1108,15 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         self.temp_rate.valueChanged.connect(lambda _value: self._sync_segment_fields("temp", "rate_or_samples"))
         self.temp_samples.valueChanged.connect(lambda _value: self._sync_segment_fields("temp", "rate_or_samples"))
         self.temp_seconds.valueChanged.connect(lambda _value: self._sync_segment_fields("temp", "seconds"))
+        self.force_rate.valueChanged.connect(
+            lambda _value: self._sync_segment_fields("force", "rate_or_samples")
+        )
+        self.force_samples.valueChanged.connect(
+            lambda _value: self._sync_segment_fields("force", "rate_or_samples")
+        )
+        self.force_seconds.valueChanged.connect(
+            lambda _value: self._sync_segment_fields("force", "seconds")
+        )
         for widget in (
             self.accel_plot_window,
             self.accel_plot_min,
@@ -828,6 +1124,9 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
             self.temp_plot_window,
             self.temp_plot_min,
             self.temp_plot_max,
+            self.force_plot_window,
+            self.force_plot_min,
+            self.force_plot_max,
         ):
             widget.valueChanged.connect(lambda _value: self._refresh_plot_display_settings())
         self.temp_alert_threshold.valueChanged.connect(lambda _value: self._update_temperature_badge())
@@ -836,9 +1135,20 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
     def _sync_segment_fields(self, group: str, changed: str) -> None:
         if self._syncing_fields:
             return
-        rate = self.accel_rate if group == "accel" else self.temp_rate
-        samples = self.accel_samples if group == "accel" else self.temp_samples
-        seconds = self.accel_seconds if group == "accel" else self.temp_seconds
+        if group == "accel":
+            rate = self.accel_rate
+            samples = self.accel_samples
+            seconds = self.accel_seconds
+        elif group == "temp":
+            rate = self.temp_rate
+            samples = self.temp_samples
+            seconds = self.temp_seconds
+        elif group == "force":
+            rate = self.force_rate
+            samples = self.force_samples
+            seconds = self.force_seconds
+        else:
+            raise ValueError(f"Unsupported segment settings group: {group}")
 
         try:
             self._syncing_fields = True
@@ -869,8 +1179,15 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         try:
             self.temperature_card_config = load_temperature_card_config(self.temperature_card_config_path)
             self._add_temperature_card_rows(self.temperature_card_config)
+            self._refresh_multi_speed_temperature_channels()
         except Exception as exc:
             self._log(f"DAMX-8013 config skipped: {type(exc).__name__}: {exc}")
+
+        try:
+            self.x505a_config = self._x505a_config_from_ui()
+            self._add_x505a_row(self.x505a_config)
+        except Exception as exc:
+            self._log(f"X505A config skipped: {type(exc).__name__}: {exc}")
 
         for device in snapshot["devices"]:
             signal_type = infer_signal_type(str(device.get("product_type") or ""))
@@ -890,7 +1207,9 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
                 self.channel_list_layout.insertWidget(self.channel_list_layout.count() - 1, row)
 
         if not self.channel_rows:
-            empty = QtWidgets.QLabel("No supported NI 9234, NI 9216, or DAMX-8013 channels detected.")
+            empty = QtWidgets.QLabel(
+                "No supported NI 9234, NI 9216, DAMX-8013, or X505A channels detected."
+            )
             self.channel_list_layout.insertWidget(self.channel_list_layout.count() - 1, empty)
         self._log("Device refresh completed.")
 
@@ -909,6 +1228,25 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
             self.channel_rows.append(row)
             self.channel_list_layout.insertWidget(self.channel_list_layout.count() - 1, row)
         self._log(f"DAMX-8013 configured on {config.port}: 2 NTC channel(s).")
+
+    def _add_x505a_row(self, config: X505AConfig) -> None:
+        channel_name = build_force_channel_name(config.device_alias)
+        module = config.device_alias
+        if config.port:
+            module = f"{module} ({config.port})"
+        row = ChannelRowWidget(
+            module=module,
+            product_type=config.model,
+            channel=channel_name,
+            signal_type=SignalType.FORCE,
+            metadata=self._channel_metadata_default(channel_name),
+            selection_default=self._channel_selection_default(channel_name),
+            metadata_changed=self._handle_channel_metadata_changed,
+        )
+        self.channel_rows.append(row)
+        self.channel_list_layout.insertWidget(self.channel_list_layout.count() - 1, row)
+        port_label = config.port or "COM not set"
+        self._log(f"X505A configured as {config.device_alias}: {port_label}.")
 
     def _clear_channel_rows(self) -> None:
         for row in self.channel_rows:
@@ -963,6 +1301,13 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
             self._log(f"Channel defaults saved: {STARTUP_CONFIG_PATH}")
 
     def start_acquisition(self) -> bool:
+        if self.force_command_active:
+            QtWidgets.QMessageBox.information(
+                self,
+                "X505A",
+                "Wait for the X505A command to finish before starting acquisition.",
+            )
+            return False
         try:
             self._validate_plot_display_settings()
             config = self._build_run_configuration()
@@ -978,12 +1323,22 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         self.plot_dirty = set(PLOT_SIGNAL_TYPES)
         self.latest_temperatures.clear()
         self.latest_ntc_temperatures.clear()
+        self.latest_force_reading = None
         self._update_temperature_badge()
+        self._update_force_badge()
         self.monitoring_started_at = time.monotonic()
         self.recording_started_at = None
         self.recorded_segment_count = 0
         self.last_recorded_segment_count = 0
         self.recording_run_dir = None
+        self.tag_capture_started_at = None
+        self.tag_capture_dir = None
+        self.tag_capture_finishing = False
+        self.tag_capture_duration_s = TAG_CAPTURE_DURATION_S
+        self.tag_capture_timer.stop()
+        self.standard_tag_button.setEnabled(False)
+        self.standard_tag_status_label.setText("Ready")
+        self.standard_tag_progress.setValue(0)
         self.start_button.setEnabled(False)
         active_has_saves = self.controller.has_saves
         self.trigger_button.setEnabled(active_has_saves)
@@ -1010,8 +1365,385 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         self._log(f"Recording triggered: {run_dir}")
         return run_dir
 
+    def start_tag_capture(self) -> None:
+        legacy_run = self.standard_workflow_run
+        multi_run = self.multi_speed_workflow_run
+        multi_ready = multi_run is not None and multi_run.status == "ready_to_capture"
+        legacy_ready = legacy_run is not None and legacy_run.status == "running"
+        if not (multi_ready or legacy_ready) or not self.controller.recording:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Tag capture",
+                "Tag capture is not available in the current workflow state.",
+            )
+            return
+        if self.controller.tag_capture_active or self.controller.tag_capture_finishing:
+            return
+        workflow_context = None
+        duration_s = TAG_CAPTURE_DURATION_S
+        if multi_ready and multi_run is not None:
+            self._close_thermal_balance_message()
+            now = time.monotonic()
+            snapshot = multi_run.snapshot(now)
+            slope_is_within_limit = (
+                snapshot.slope_deg_c_per_min is not None
+                and abs(snapshot.slope_deg_c_per_min)
+                <= multi_run.config.max_abs_slope_deg_c_per_min
+            )
+            if not slope_is_within_limit:
+                slope = (
+                    "unavailable"
+                    if snapshot.slope_deg_c_per_min is None
+                    else f"{snapshot.slope_deg_c_per_min:+.4f} degC/min"
+                )
+                choice = QtWidgets.QMessageBox.question(
+                    self,
+                    "Capture outside current balance limit",
+                    (
+                        "This stage reached thermal balance earlier, but the current "
+                        f"temperature rate is {slope}.\n"
+                        f"Configured limit: |rate| <= "
+                        f"{multi_run.config.max_abs_slope_deg_c_per_min:.4f} degC/min.\n\n"
+                        "Start the one-minute capture anyway?"
+                    ),
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                    QtWidgets.QMessageBox.No,
+                )
+                if choice != QtWidgets.QMessageBox.Yes:
+                    self._update_tag_capture_button()
+                    return
+            workflow_context = multi_run.begin_capture(now)
+            duration_s = multi_run.config.capture_duration_s
+        try:
+            tag_dir = self.controller.start_tag_capture(
+                duration_s,
+                workflow_context=workflow_context,
+            )
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self, "Tag capture failed", str(exc))
+            if multi_run is not None and multi_run.status == "capturing":
+                self._finish_multi_speed_workflow(
+                    "failed",
+                    f"Multi-speed stage capture failed: {type(exc).__name__}: {exc}",
+                    stop_spindle=True,
+                    stop_acquisition=True,
+                    stop_delay_ms=0,
+                )
+            return
+
+        self.tag_capture_started_at = time.monotonic()
+        self.tag_capture_duration_s = duration_s
+        self.tag_capture_dir = tag_dir
+        self.tag_capture_finishing = False
+        self.standard_tag_button.setEnabled(False)
+        self.standard_tag_status_label.setText(
+            f"Capturing 00:00:00 / {format_elapsed(duration_s)}"
+        )
+        self.standard_tag_progress.setValue(0)
+        self.tag_capture_timer.start()
+        if multi_run is not None and multi_run.status == "capturing":
+            self._annotate_manifest_with_multi_speed_workflow("running")
+            self._update_multi_speed_workflow_display()
+        self._log(f"Tag capture started for the next {duration_s:g} seconds: {tag_dir}")
+
+    def _poll_tag_capture(self) -> None:
+        started_at = self.tag_capture_started_at
+        if started_at is None:
+            self.tag_capture_timer.stop()
+            return
+        elapsed_s = max(0.0, time.monotonic() - started_at)
+        duration_s = self.tag_capture_duration_s
+        progress = min(1.0, elapsed_s / duration_s)
+        self.standard_tag_progress.setValue(int(round(progress * 1000)))
+        self.standard_tag_status_label.setText(
+            f"Capturing {format_elapsed(min(elapsed_s, duration_s))} / "
+            f"{format_elapsed(duration_s)}"
+        )
+        if elapsed_s < duration_s:
+            return
+        self.tag_capture_started_at = None
+        self.tag_capture_finishing = True
+        self.tag_capture_timer.stop()
+        self.standard_tag_progress.setValue(1000)
+        self.standard_tag_status_label.setText("Saving...")
+        if self.multi_speed_workflow_run is not None:
+            self.multi_speed_workflow_run.begin_saving()
+            self._annotate_manifest_with_multi_speed_workflow("running")
+            self._update_multi_speed_workflow_display()
+        self.controller.stop_tag_capture(status="completed")
+
+    def _interrupt_tag_capture(self) -> None:
+        if not self.controller.tag_capture_active:
+            return
+        self.tag_capture_started_at = None
+        self.tag_capture_finishing = True
+        self.tag_capture_timer.stop()
+        self.standard_tag_button.setEnabled(False)
+        self.standard_tag_status_label.setText("Saving partial data...")
+        self.controller.stop_tag_capture(status="interrupted")
+
+    def _update_tag_capture_button(self) -> None:
+        multi_run = self.multi_speed_workflow_run
+        if multi_run is not None and multi_run.status not in {
+            "completed",
+            "failed",
+            "emergency_stopped",
+        }:
+            enabled = (
+                multi_run.status == "ready_to_capture"
+                and self.controller.recording
+                and not self.controller.tag_capture_active
+                and not self.controller.tag_capture_finishing
+                and not self.tag_capture_finishing
+            )
+            duration_s = multi_run.config.capture_duration_s
+            duration_label = "1 Min" if abs(duration_s - 60.0) < 1e-9 else f"{duration_s:g}s"
+            self.standard_tag_button.setText(f"Capture Current Stage ({duration_label})")
+            self.standard_tag_button.setEnabled(enabled)
+            return
+        run = self.standard_workflow_run
+        enabled = (
+            run is not None
+            and run.status == "running"
+            and self.controller.recording
+            and not self.controller.tag_capture_active
+            and not self.controller.tag_capture_finishing
+            and not self.tag_capture_finishing
+        )
+        self.standard_tag_button.setText("Tag Next 1 Min")
+        self.standard_tag_button.setEnabled(enabled)
+
+    def _refresh_multi_speed_temperature_channels(self) -> None:
+        if not hasattr(self, "multi_speed_temperature_channel"):
+            return
+        current = self.multi_speed_temperature_channel.currentText().strip()
+        configured = self.startup_config.multi_speed_flow.temperature_channel.strip()
+        channels = [
+            build_temperature_channel_name(self.temperature_card_config.port, channel_number)
+            for channel_number in range(1, DAMX8013_CHANNEL_COUNT + 1)
+        ]
+        self.multi_speed_temperature_channel.clear()
+        self.multi_speed_temperature_channel.addItems(channels)
+        preferred = current or configured
+        if preferred in channels:
+            self.multi_speed_temperature_channel.setCurrentText(preferred)
+
+    def _add_multi_speed_stage_row(self, target_rpm: int, warmup_min: float) -> None:
+        row = self.multi_speed_stage_table.rowCount()
+        self.multi_speed_stage_table.insertRow(row)
+        rpm = self._int_spin(1, self.spindle_config.safety.max_rpm, target_rpm)
+        warmup = self._double_spin(
+            MIN_STAGE_WARMUP_S / 60.0,
+            1440.0,
+            max(MIN_STAGE_WARMUP_S / 60.0, warmup_min),
+            decimals=1,
+        )
+        warmup.setSuffix(" min")
+        self.multi_speed_stage_table.setCellWidget(row, 0, rpm)
+        self.multi_speed_stage_table.setCellWidget(row, 1, warmup)
+        self.multi_speed_stage_table.selectRow(row)
+
+    def _add_default_multi_speed_stage(self) -> None:
+        target = self.spindle_target_rpm.value()
+        if self.multi_speed_stage_table.rowCount():
+            widget = self.multi_speed_stage_table.cellWidget(
+                self.multi_speed_stage_table.rowCount() - 1,
+                0,
+            )
+            if isinstance(widget, QtWidgets.QSpinBox):
+                target = widget.value()
+        self._add_multi_speed_stage_row(target, MIN_STAGE_WARMUP_S / 60.0)
+
+    def _remove_multi_speed_stage(self) -> None:
+        row = self.multi_speed_stage_table.currentRow()
+        if row < 0:
+            row = self.multi_speed_stage_table.rowCount() - 1
+        if row >= 0:
+            self.multi_speed_stage_table.removeRow(row)
+
+    def _move_multi_speed_stage(self, offset: int) -> None:
+        row = self.multi_speed_stage_table.currentRow()
+        target_row = row + offset
+        if row < 0 or not 0 <= target_row < self.multi_speed_stage_table.rowCount():
+            return
+        stages = self._multi_speed_stage_values()
+        stages[row], stages[target_row] = stages[target_row], stages[row]
+        self.multi_speed_stage_table.setRowCount(0)
+        for target_rpm, warmup_min in stages:
+            self._add_multi_speed_stage_row(target_rpm, warmup_min)
+        self.multi_speed_stage_table.selectRow(target_row)
+
+    def _multi_speed_stage_values(self) -> list[tuple[int, float]]:
+        stages = []
+        for row in range(self.multi_speed_stage_table.rowCount()):
+            rpm = self.multi_speed_stage_table.cellWidget(row, 0)
+            warmup = self.multi_speed_stage_table.cellWidget(row, 1)
+            if not isinstance(rpm, QtWidgets.QSpinBox) or not isinstance(
+                warmup,
+                QtWidgets.QDoubleSpinBox,
+            ):
+                continue
+            stages.append((rpm.value(), warmup.value()))
+        return stages
+
+    def _multi_speed_workflow_config_from_ui(self) -> MultiSpeedWorkflowConfig:
+        base = self.startup_config.multi_speed_flow
+        stages = tuple(
+            ThermalStageConfig(target_rpm=target_rpm, min_warmup_s=warmup_min * 60.0)
+            for target_rpm, warmup_min in self._multi_speed_stage_values()
+        )
+        return MultiSpeedWorkflowConfig(
+            stages=stages,
+            temperature_channel=self.multi_speed_temperature_channel.currentText().strip(),
+            thermal_window_s=base.thermal_window_s,
+            max_abs_slope_deg_c_per_min=self.multi_speed_slope_limit.value(),
+            capture_duration_s=base.capture_duration_s,
+            speed_tolerance_rpm=base.speed_tolerance_rpm,
+            speed_stable_s=base.speed_stable_s,
+            speed_feedback_stale_s=base.speed_feedback_stale_s,
+            speed_reach_timeout_s=base.speed_reach_timeout_s,
+            speed_command_max_retries=base.speed_command_max_retries,
+            temperature_stale_s=base.temperature_stale_s,
+            initial_ramp=InitialRampConfig(
+                start_rpm=self.multi_speed_ramp_start_rpm.value(),
+                step_rpm=self.multi_speed_ramp_step_rpm.value(),
+                hold_s=self.multi_speed_ramp_hold.value(),
+            ),
+        )
+
+    def start_multi_speed_workflow(self) -> None:
+        if self._standard_workflow_is_active():
+            return
+        if self.controller.running:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Multi-speed thermal flow",
+                "Stop the current acquisition before starting a multi-speed run.",
+            )
+            return
+        if self.spindle_device is None:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Multi-speed thermal flow",
+                "Connect spindle before starting.",
+            )
+            return
+
+        try:
+            config = self._multi_speed_workflow_config_from_ui()
+            validate_multi_speed_workflow_config(
+                config,
+                min_allowed_rpm=1,
+                max_allowed_rpm=self.spindle_config.safety.max_rpm,
+                require_temperature_channel=True,
+            )
+            thermal_row = next(
+                (
+                    row
+                    for row in self.channel_rows
+                    if row.channel == config.temperature_channel
+                    and row.signal_type == SignalType.TEMPERATURE_NTC
+                ),
+                None,
+            )
+            if thermal_row is None:
+                raise ValueError(f"Thermal NTC channel is unavailable: {config.temperature_channel}")
+            if not thermal_row.save_checkbox.isChecked():
+                raise ValueError(
+                    f"Select Save for thermal NTC channel {config.temperature_channel}."
+                )
+            if not any(row.save_checkbox.isChecked() for row in self.channel_rows):
+                raise ValueError("Select at least one Save channel before starting.")
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self, "Multi-speed flow config failed", str(exc))
+            return
+
+        self.target_speed_edit.clear()
+        self.ramp_method_edit.setText("multi_speed_thermal_balance")
+        self.run_duration_edit.clear()
+        if not self.start_acquisition():
+            return
+
+        settle_s = self._standard_workflow_settle_delay_s()
+        self.multi_speed_workflow_pending_config = config
+        self.multi_speed_workflow_waiting_for_settle = True
+        self._set_standard_workflow_inputs_enabled(False)
+        self.standard_start_button.setEnabled(False)
+        self.multi_speed_start_button.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self.force_zero_button.setEnabled(False)
+        self.trigger_button.setEnabled(False)
+        self.standard_tag_button.setEnabled(False)
+        self.spindle_set_button.setEnabled(False)
+        self.standard_emergency_button.setEnabled(True)
+        self.standard_status_label.setText("Settling")
+        self.standard_step_label.setText("pre-trigger")
+        self.standard_target_label.setText("-- rpm")
+        self.standard_remaining_label.setText(format_elapsed(settle_s))
+        self.standard_warmup_label.setText("--")
+        self.standard_thermal_label.setText("--")
+        self.standard_progress.setValue(0)
+        self._log(
+            f"Multi-speed thermal flow waiting {settle_s:.1f}s for acquisition settle."
+        )
+        QtCore.QTimer.singleShot(
+            int(round(settle_s * 1000.0)),
+            self._start_multi_speed_workflow_recording,
+        )
+
+    def _start_multi_speed_workflow_recording(self) -> None:
+        config = self.multi_speed_workflow_pending_config
+        self.multi_speed_workflow_pending_config = None
+        self.multi_speed_workflow_waiting_for_settle = False
+        if config is None:
+            return
+        if not self.controller.running:
+            self._restore_standard_workflow_controls()
+            return
+        if self.spindle_device is None:
+            self._request_acquisition_stop(
+                "Multi-speed flow aborted because spindle is disconnected."
+            )
+            self._restore_standard_workflow_controls()
+            return
+
+        run_dir = self.trigger_recording()
+        if run_dir is None:
+            self._request_acquisition_stop(
+                "Multi-speed flow aborted because recording could not be triggered."
+            )
+            self._restore_standard_workflow_controls()
+            return
+
+        now = time.monotonic()
+        self.multi_speed_workflow_run = MultiSpeedWorkflowRun(
+            config,
+            min_allowed_rpm=1,
+            max_allowed_rpm=self.spindle_config.safety.max_rpm,
+            started_at_monotonic=now,
+        )
+        self.multi_speed_workflow_run_dir = run_dir
+        self.multi_speed_workflow_started_at_local = datetime.now().isoformat(timespec="seconds")
+        self.multi_speed_workflow_finished_at_local = ""
+        self._set_standard_workflow_inputs_enabled(False)
+        self.standard_start_button.setEnabled(False)
+        self.multi_speed_start_button.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self.trigger_button.setEnabled(False)
+        self.spindle_set_button.setEnabled(False)
+        self.standard_emergency_button.setEnabled(True)
+        self._annotate_manifest_with_multi_speed_workflow("running")
+        if self.multi_speed_workflow_run.status == "initial_ramp":
+            self._send_multi_speed_initial_ramp_command()
+        else:
+            self._send_multi_speed_workflow_stage(self.multi_speed_workflow_run.current_stage)
+        self._update_multi_speed_workflow_display()
+        self._update_tag_capture_button()
+        self.standard_workflow_timer.start()
+        self._log(f"Multi-speed thermal flow started: {run_dir}")
+
     def start_standard_workflow(self) -> None:
-        if self.standard_workflow_run is not None and self.standard_workflow_run.status == "running":
+        if self._standard_workflow_is_active():
             return
         if self.controller.running:
             QtWidgets.QMessageBox.information(
@@ -1053,6 +1785,7 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         self.standard_start_button.setEnabled(False)
         self.start_button.setEnabled(False)
         self.trigger_button.setEnabled(False)
+        self.standard_tag_button.setEnabled(False)
         self.spindle_set_button.setEnabled(False)
         self.standard_emergency_button.setEnabled(True)
         self.standard_status_label.setText("Settling")
@@ -1102,10 +1835,39 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         self._annotate_manifest_with_standard_workflow("running")
         self._send_standard_workflow_step(self.standard_workflow_run.current_step)
         self._update_standard_workflow_display()
+        self._update_tag_capture_button()
         self.standard_workflow_timer.start()
         self._log(f"Standard flow started: {run_dir}")
 
     def emergency_stop_standard_workflow(self) -> None:
+        if (
+            self.multi_speed_workflow_pending_config is not None
+            or self.multi_speed_workflow_waiting_for_settle
+        ):
+            self.multi_speed_workflow_pending_config = None
+            self.multi_speed_workflow_waiting_for_settle = False
+            if self.spindle_device is not None:
+                self._run_spindle_command(self.spindle_device.stop, "Emergency stop command sent.")
+            self._request_acquisition_stop(
+                "Multi-speed thermal flow emergency stop requested during settle."
+            )
+            self._restore_standard_workflow_controls()
+            return
+        multi_run = self.multi_speed_workflow_run
+        if multi_run is not None and multi_run.status not in {
+            "completed",
+            "failed",
+            "emergency_stopped",
+        }:
+            multi_run.emergency_stop()
+            self._finish_multi_speed_workflow(
+                "emergency_stopped",
+                "Multi-speed thermal flow emergency stop requested.",
+                stop_spindle=True,
+                stop_acquisition=True,
+                stop_delay_ms=0,
+            )
+            return
         if self.standard_workflow_pending_config is not None or self.standard_workflow_waiting_for_settle:
             self.standard_workflow_pending_config = None
             self.standard_workflow_waiting_for_settle = False
@@ -1155,15 +1917,142 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
             )
             return
         rpm = step.target_rpm
+        prepare = step.index == 0
         self.spindle_target_rpm.setValue(rpm)
         self._run_spindle_command(
-            lambda: device.set_speed_rpm(rpm, prepare=True),
+            lambda: device.set_speed_rpm(rpm, prepare=prepare),
             (
                 f"Standard flow step {step.index + 1}/"
                 f"{len(self.standard_workflow_run.steps) if self.standard_workflow_run else '?'}: "
                 f"{step.phase} target {rpm} rpm, hold {step.hold_s:.1f}s."
             ),
         )
+
+    def _send_multi_speed_initial_ramp_command(self) -> None:
+        device = self.spindle_device
+        run = self.multi_speed_workflow_run
+        if device is None or run is None or run.status != "initial_ramp":
+            self._finish_multi_speed_workflow(
+                "failed",
+                "Multi-speed initial ramp failed because spindle is disconnected.",
+                stop_spindle=False,
+                stop_acquisition=True,
+                stop_delay_ms=0,
+            )
+            return
+        rpm = run.current_initial_ramp_target_rpm
+        step_index = run.initial_ramp_index + 1
+        step_count = len(run.initial_ramp_speeds)
+        hold_s = 0.0 if run.current_initial_ramp_is_final else run.config.initial_ramp.hold_s
+        prepare = run.initial_ramp_index == 0 and run.speed_command_attempts == 0
+        attempt = run.speed_command_attempts + 1
+        self.spindle_target_rpm.setValue(rpm)
+        self._run_spindle_command(
+            lambda: device.set_speed_rpm(rpm, prepare=prepare),
+            (
+                f"Multi-speed initial ramp {step_index}/{step_count}: "
+                f"target {rpm} rpm"
+                + (f", hold {hold_s:.1f}s" if hold_s else "")
+                + f", command attempt {attempt}/{1 + run.config.speed_command_max_retries}."
+            ),
+            on_success=lambda: self._mark_multi_speed_command_sent(
+                run,
+                "initial_ramp",
+                rpm,
+            ),
+        )
+
+    def _send_multi_speed_final_ramp_command(self) -> None:
+        device = self.spindle_device
+        run = self.multi_speed_workflow_run
+        if device is None or run is None or run.status != "final_ramp":
+            self._finish_multi_speed_workflow(
+                "failed",
+                "Multi-speed final ramp failed because spindle is disconnected.",
+                stop_spindle=False,
+                stop_acquisition=True,
+                stop_delay_ms=0,
+            )
+            return
+        rpm = run.current_final_ramp_target_rpm
+        step_index = run.final_ramp_index + 1
+        step_count = len(run.final_ramp_speeds)
+        hold_s = run.config.initial_ramp.hold_s
+        attempt = run.speed_command_attempts + 1
+        self.spindle_target_rpm.setValue(rpm)
+        self._run_spindle_command(
+            lambda: device.set_speed_rpm(rpm, prepare=False),
+            (
+                f"Multi-speed final ramp {step_index}/{step_count}: "
+                f"target {rpm} rpm, hold {hold_s:.1f}s after actual speed is reached, "
+                f"command attempt {attempt}/{1 + run.config.speed_command_max_retries}."
+            ),
+            on_success=lambda: self._mark_multi_speed_command_sent(
+                run,
+                "final_ramp",
+                rpm,
+            ),
+        )
+
+    def _send_multi_speed_workflow_stage(self, stage: ThermalStageConfig) -> None:
+        device = self.spindle_device
+        run = self.multi_speed_workflow_run
+        if device is None or run is None:
+            self._finish_multi_speed_workflow(
+                "failed",
+                "Multi-speed thermal flow failed because spindle is disconnected.",
+                stop_spindle=False,
+                stop_acquisition=True,
+                stop_delay_ms=0,
+            )
+            return
+        self._close_thermal_balance_message()
+        rpm = stage.target_rpm
+        prepare = run.stage_index == 0 and run.speed_command_attempts == 0
+        attempt = run.speed_command_attempts + 1
+        self.spindle_target_rpm.setValue(rpm)
+        self._run_spindle_command(
+            lambda: device.set_speed_rpm(rpm, prepare=prepare),
+            (
+                f"Multi-speed stage {run.stage_index + 1}/{len(run.config.stages)}: "
+                f"target {rpm} rpm, minimum warm-up {stage.min_warmup_s / 60.0:.1f} min, "
+                f"command attempt {attempt}/{1 + run.config.speed_command_max_retries}."
+            ),
+            on_success=lambda: self._mark_multi_speed_command_sent(
+                run,
+                "stage",
+                rpm,
+            ),
+        )
+
+    def _mark_multi_speed_command_sent(
+        self,
+        run: MultiSpeedWorkflowRun,
+        command_kind: str,
+        target_rpm: int,
+    ) -> None:
+        if self.multi_speed_workflow_run is not run:
+            return
+        if command_kind == "initial_ramp":
+            if (
+                run.status != "initial_ramp"
+                or run.current_initial_ramp_target_rpm != target_rpm
+            ):
+                return
+            run.mark_initial_ramp_command_sent(time.monotonic())
+        elif command_kind == "final_ramp":
+            if (
+                run.status != "final_ramp"
+                or run.current_final_ramp_target_rpm != target_rpm
+            ):
+                return
+            run.mark_final_ramp_command_sent(time.monotonic())
+        else:
+            if run.status != "waiting_for_speed" or run.current_stage.target_rpm != target_rpm:
+                return
+            run.mark_stage_command_sent(time.monotonic())
+        self._annotate_manifest_with_multi_speed_workflow("running")
+        self._update_multi_speed_workflow_display()
 
     def _standard_workflow_settle_delay_s(self) -> float:
         has_vibration = any(
@@ -1176,6 +2065,57 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         return max(0.0, self.accel_settle.value())
 
     def _poll_standard_workflow(self) -> None:
+        multi_run = self.multi_speed_workflow_run
+        if multi_run is not None and multi_run.status not in {
+            "completed",
+            "failed",
+            "emergency_stopped",
+        }:
+            event = multi_run.update(time.monotonic())
+            if event is not None and event.kind in {
+                "set_initial_ramp_speed",
+                "retry_initial_ramp_speed",
+            }:
+                self._send_multi_speed_initial_ramp_command()
+            elif event is not None and event.kind in {
+                "set_final_ramp_speed",
+                "retry_final_ramp_speed",
+            }:
+                self._send_multi_speed_final_ramp_command()
+            elif event is not None and event.kind == "retry_stage_speed":
+                self._send_multi_speed_workflow_stage(multi_run.current_stage)
+            elif event is not None and event.kind == "speed_reach_failed":
+                self._finish_multi_speed_workflow(
+                    "failed",
+                    multi_run.speed_failure_reason
+                    or f"Multi-speed target {event.target_rpm} rpm was not reached.",
+                    stop_spindle=True,
+                    stop_acquisition=True,
+                    stop_delay_ms=0,
+                )
+                return
+            elif event is not None and event.kind == "complete":
+                self._finish_multi_speed_workflow(
+                    "completed",
+                    "Multi-speed thermal flow completed after controlled ramp-down.",
+                    stop_spindle=True,
+                    stop_acquisition=True,
+                    stop_delay_ms=max(100, self.spindle_config.ui.poll_interval_ms),
+                )
+                return
+            elif event is not None and event.kind == "thermal_balanced":
+                self._annotate_manifest_with_multi_speed_workflow("running")
+                self._show_thermal_balance_message()
+            elif event is not None and event.kind == "thermal_unstable":
+                self._close_thermal_balance_message()
+                self._annotate_manifest_with_multi_speed_workflow("running")
+                self._log("Thermal balance was lost; continuing warm-up and evaluation.")
+            elif event is not None and event.kind == "capture_ready_restored":
+                self._log("Stage capture eligibility restored after valid data resumed.")
+            self._update_tag_capture_button()
+            self._update_multi_speed_workflow_display()
+            return
+
         run = self.standard_workflow_run
         if run is None or run.status != "running":
             self.standard_workflow_timer.stop()
@@ -1206,6 +2146,7 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         run = self.standard_workflow_run
         if run is not None and status == "failed":
             run.fail()
+        self._interrupt_tag_capture()
         self.standard_workflow_timer.stop()
         self.standard_workflow_finished_at_local = datetime.now().isoformat(timespec="seconds")
         self._annotate_manifest_with_standard_workflow(status)
@@ -1230,6 +2171,8 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
             self.standard_step_label.setText("--")
             self.standard_target_label.setText("-- rpm")
             self.standard_remaining_label.setText("--")
+            self.standard_warmup_label.setText("--")
+            self.standard_thermal_label.setText("--")
             self.standard_progress.setValue(0)
             return
         snapshot = run.snapshot(time.monotonic())
@@ -1238,6 +2181,8 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         self.standard_step_label.setText(f"{snapshot.step_index}/{snapshot.step_count}")
         self.standard_target_label.setText(f"{snapshot.target_rpm} rpm")
         self.standard_remaining_label.setText(format_elapsed(snapshot.remaining_s))
+        self.standard_warmup_label.setText(format_elapsed(snapshot.elapsed_s))
+        self.standard_thermal_label.setText("Fixed-duration flow")
         self.standard_progress.setValue(int(round(snapshot.progress_fraction * 1000)))
 
     def _set_standard_workflow_inputs_enabled(self, enabled: bool) -> None:
@@ -1249,16 +2194,39 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
             self.standard_max_hold,
         ):
             widget.setEnabled(enabled)
+        self.standard_workflow_tabs.setEnabled(enabled)
 
     def _restore_standard_workflow_controls(self) -> None:
         self._set_standard_workflow_inputs_enabled(True)
         self.standard_start_button.setEnabled(True)
+        self.multi_speed_start_button.setEnabled(True)
+        self.standard_tag_button.setEnabled(False)
         self.standard_emergency_button.setEnabled(self.spindle_device is not None)
         if self.spindle_device is not None:
             self.spindle_set_button.setEnabled(True)
             self.spindle_stop_button.setEnabled(True)
         if not self.controller.running:
             self.start_button.setEnabled(True)
+
+    def _standard_workflow_is_active(self) -> bool:
+        legacy_active = (
+            self.standard_workflow_pending_config is not None
+            or self.standard_workflow_waiting_for_settle
+            or (
+                self.standard_workflow_run is not None
+                and self.standard_workflow_run.status == "running"
+            )
+        )
+        multi_active = (
+            self.multi_speed_workflow_pending_config is not None
+            or self.multi_speed_workflow_waiting_for_settle
+            or (
+                self.multi_speed_workflow_run is not None
+                and self.multi_speed_workflow_run.status
+                not in {"completed", "failed", "emergency_stopped"}
+            )
+        )
+        return legacy_active or multi_active
 
     def _annotate_manifest_with_standard_workflow(self, status: str) -> None:
         run_dir = self.standard_workflow_run_dir
@@ -1287,11 +2255,276 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         except Exception as exc:
             self._log(f"Standard flow manifest annotation failed: {type(exc).__name__}: {exc}")
 
+    def _finish_multi_speed_workflow(
+        self,
+        status: str,
+        message: str,
+        *,
+        stop_spindle: bool,
+        stop_acquisition: bool,
+        stop_delay_ms: int,
+    ) -> None:
+        run = self.multi_speed_workflow_run
+        if run is not None and status == "failed":
+            run.fail()
+        self._close_thermal_balance_message()
+        self._interrupt_tag_capture()
+        self.standard_workflow_timer.stop()
+        self.multi_speed_workflow_finished_at_local = datetime.now().isoformat(
+            timespec="seconds"
+        )
+        self._annotate_manifest_with_multi_speed_workflow(status)
+        self._update_multi_speed_workflow_display(status_override=status)
+        self._log(message)
+        if stop_spindle and self.spindle_device is not None:
+            self._run_spindle_command(
+                self.spindle_device.stop,
+                "Multi-speed thermal flow spindle stop command sent.",
+            )
+        if stop_acquisition:
+            if stop_delay_ms > 0:
+                QtCore.QTimer.singleShot(
+                    stop_delay_ms,
+                    lambda: self._request_acquisition_stop(
+                        "Multi-speed thermal flow acquisition stop requested."
+                    ),
+                )
+            else:
+                self._request_acquisition_stop(
+                    "Multi-speed thermal flow acquisition stop requested."
+                )
+
+    def _update_multi_speed_workflow_display(
+        self,
+        status_override: str | None = None,
+    ) -> None:
+        run = self.multi_speed_workflow_run
+        if run is None:
+            return
+        snapshot = run.snapshot(time.monotonic())
+        status = status_override or snapshot.status
+        labels = {
+            "initial_ramp": "Initial slow ramp",
+            "final_ramp": "Final controlled ramp-down",
+            "waiting_for_speed": "Waiting for target speed",
+            "warming": "Minimum warm-up",
+            "evaluating_balance": "Evaluating thermal balance",
+            "ready_to_capture": "Balance qualified — capture available",
+            "qualified_waiting_for_speed": "Qualified — waiting for valid data",
+            "capturing": "Capturing current stage",
+            "saving": "Saving current stage",
+            "completed": "Completed",
+            "failed": "Failed",
+            "emergency_stopped": "Emergency stopped",
+        }
+        self.standard_status_label.setText(labels.get(status, status))
+        actual = "--" if snapshot.actual_rpm is None else f"{snapshot.actual_rpm:.1f}"
+        if status == "initial_ramp":
+            self.standard_step_label.setText(
+                f"ramp {snapshot.ramp_step_index}/{snapshot.ramp_step_count}"
+            )
+            self.standard_target_label.setText(
+                f"command {snapshot.ramp_target_rpm} rpm; "
+                f"stage 1 target {snapshot.target_rpm} rpm; actual {actual} rpm"
+            )
+            if snapshot.ramp_speed_reached:
+                ramp_remaining = format_elapsed(snapshot.ramp_remaining_s)
+            elif snapshot.speed_command_attempt == 0:
+                ramp_remaining = "sending speed command"
+            else:
+                ramp_remaining = (
+                    f"waiting for {snapshot.ramp_target_rpm} ± "
+                    f"{run.config.speed_tolerance_rpm:g} rpm; retry "
+                    f"{snapshot.speed_command_attempt - 1}/"
+                    f"{run.config.speed_command_max_retries} in "
+                    f"{format_elapsed(snapshot.speed_reach_remaining_s)}"
+                )
+            self.standard_remaining_label.setText(ramp_remaining)
+            self.standard_warmup_label.setText("starts after final target is stable")
+            self.standard_thermal_label.setText("full-run raw data recording")
+            ramp_progress = (
+                snapshot.ramp_step_index / snapshot.ramp_step_count
+                if snapshot.ramp_step_count
+                else 0.0
+            )
+            self.standard_progress.setValue(int(round(ramp_progress * 1000)))
+            return
+        if status == "final_ramp":
+            self.standard_step_label.setText(
+                f"down {snapshot.ramp_step_index}/{snapshot.ramp_step_count}"
+            )
+            self.standard_target_label.setText(
+                f"command {snapshot.ramp_target_rpm} rpm; actual {actual} rpm; "
+                "stop after 500 rpm hold"
+            )
+            if snapshot.ramp_speed_reached:
+                ramp_remaining = format_elapsed(snapshot.ramp_remaining_s)
+            elif snapshot.speed_command_attempt == 0:
+                ramp_remaining = "sending ramp-down command"
+            else:
+                ramp_remaining = (
+                    f"waiting for {snapshot.ramp_target_rpm} ± "
+                    f"{run.config.speed_tolerance_rpm:g} rpm; retry "
+                    f"{snapshot.speed_command_attempt - 1}/"
+                    f"{run.config.speed_command_max_retries} in "
+                    f"{format_elapsed(snapshot.speed_reach_remaining_s)}"
+                )
+            self.standard_remaining_label.setText(ramp_remaining)
+            self.standard_warmup_label.setText("stage capture complete")
+            self.standard_thermal_label.setText(
+                "controlled ramp-down; full-run raw recording continues"
+            )
+            ramp_progress = (
+                snapshot.ramp_step_index / snapshot.ramp_step_count
+                if snapshot.ramp_step_count
+                else 0.0
+            )
+            self.standard_progress.setValue(int(round(ramp_progress * 1000)))
+            return
+
+        self.standard_step_label.setText(f"{snapshot.stage_index}/{snapshot.stage_count}")
+        self.standard_target_label.setText(
+            f"stage target {snapshot.target_rpm} rpm; actual {actual} rpm"
+        )
+        if status == "waiting_for_speed":
+            if snapshot.speed_command_attempt == 0:
+                remaining = "sending stage speed command"
+            elif not snapshot.speed_target_reached:
+                remaining = (
+                    f"waiting for {snapshot.target_rpm} ± "
+                    f"{run.config.speed_tolerance_rpm:g} rpm; retry "
+                    f"{snapshot.speed_command_attempt - 1}/"
+                    f"{run.config.speed_command_max_retries} in "
+                    f"{format_elapsed(snapshot.speed_reach_remaining_s)}"
+                )
+            else:
+                remaining = "target reached; waiting for stable actual speed"
+        elif status == "qualified_waiting_for_speed":
+            remaining = "capture resumes after valid speed and NTC data"
+        elif snapshot.warmup_remaining_s > 0:
+            remaining = format_elapsed(snapshot.warmup_remaining_s)
+        elif status in {
+            "warming",
+            "evaluating_balance",
+            "ready_to_capture",
+        }:
+            remaining = (
+                f"minimum met; checking {run.config.thermal_window_s:g} s trend"
+            )
+        else:
+            remaining = "--"
+        self.standard_remaining_label.setText(remaining)
+        self.standard_warmup_label.setText(
+            f"{format_elapsed(snapshot.warmup_elapsed_s)} / "
+            f"{format_elapsed(snapshot.min_warmup_s)} minimum"
+        )
+        temperature = (
+            "-- degC"
+            if snapshot.temperature_deg_c is None
+            else f"{snapshot.temperature_deg_c:.3f} degC"
+        )
+        slope = (
+            "-- degC/min"
+            if snapshot.slope_deg_c_per_min is None
+            else f"{snapshot.slope_deg_c_per_min:+.4f} degC/min"
+        )
+        self.standard_thermal_label.setText(f"{temperature}; {slope}")
+        self.standard_progress.setValue(int(round(snapshot.progress_fraction * 1000)))
+
+    def _show_thermal_balance_message(self) -> None:
+        run = self.multi_speed_workflow_run
+        if run is None:
+            return
+        snapshot = run.snapshot(time.monotonic())
+        temperature = (
+            "--"
+            if snapshot.temperature_deg_c is None
+            else f"{snapshot.temperature_deg_c:.3f} degC"
+        )
+        slope = (
+            "--"
+            if snapshot.slope_deg_c_per_min is None
+            else f"{snapshot.slope_deg_c_per_min:+.4f} degC/min"
+        )
+        self._close_thermal_balance_message()
+        QtWidgets.QApplication.beep()
+        message = QtWidgets.QMessageBox(self)
+        message.setWindowTitle("Thermal balance reached")
+        message.setIcon(QtWidgets.QMessageBox.Information)
+        message.setText(
+            f"Stage {snapshot.stage_index}/{snapshot.stage_count} is ready for capture."
+        )
+        message.setInformativeText(
+            f"Target speed: {snapshot.target_rpm} rpm\n"
+            f"Warm-up time: {format_elapsed(snapshot.warmup_elapsed_s)}\n"
+            f"Current temperature: {temperature}\n"
+            f"Temperature rate: {slope}\n"
+            f"Balance limit: |rate| <= "
+            f"{run.config.max_abs_slope_deg_c_per_min:.4f} degC/min\n\n"
+            "Click Capture Current Stage (1 Min) when ready. "
+            "If capture is not started, warm-up and full-run recording continue, "
+            "and this stage remains qualified for later capture."
+        )
+        message.setStandardButtons(QtWidgets.QMessageBox.Ok)
+        message.setModal(False)
+        message.finished.connect(self._clear_thermal_balance_message)
+        self.thermal_balance_message = message
+        message.open()
+        self._log(
+            f"Stage {snapshot.stage_index} thermal balance reached after "
+            f"{snapshot.warmup_elapsed_s:.1f}s; temperature rate {slope}."
+        )
+
+    def _close_thermal_balance_message(self) -> None:
+        message = self.thermal_balance_message
+        self.thermal_balance_message = None
+        if message is not None:
+            message.close()
+
+    def _clear_thermal_balance_message(self, _result: int) -> None:
+        if self.thermal_balance_message is self.sender():
+            self.thermal_balance_message = None
+
+    def _annotate_manifest_with_multi_speed_workflow(self, status: str) -> None:
+        run_dir = self.multi_speed_workflow_run_dir
+        run = self.multi_speed_workflow_run
+        if run_dir is None or run is None:
+            return
+        manifest_path = run_dir / "manifest.json"
+        if not manifest_path.exists():
+            return
+        try:
+            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+            snapshot = run.snapshot(time.monotonic())
+            payload["multi_speed_thermal_flow"] = {
+                "status": status,
+                "started_at_local": self.multi_speed_workflow_started_at_local,
+                "finished_at_local": self.multi_speed_workflow_finished_at_local or None,
+                "configuration": run.config.to_json(),
+                "initial_ramp_steps": run.initial_ramp_json(),
+                "final_ramp_steps": run.final_ramp_json(),
+                "stages": run.stages_json(),
+                "current_stage_index": snapshot.stage_index,
+                "stage_count": snapshot.stage_count,
+                "progress_fraction": snapshot.progress_fraction,
+                "thermal_balance_qualified": snapshot.thermal_balance_qualified,
+            }
+            tmp_path = manifest_path.with_suffix(".json.tmp")
+            tmp_path.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp_path.replace(manifest_path)
+        except Exception as exc:
+            self._log(
+                f"Multi-speed manifest annotation failed: {type(exc).__name__}: {exc}"
+            )
+
     def toggle_spindle_connection(self) -> None:
         if self.spindle_device is None:
             self.connect_spindle()
         else:
-            if self.standard_workflow_run is not None and self.standard_workflow_run.status == "running":
+            if self._standard_workflow_is_active():
                 QtWidgets.QMessageBox.information(
                     self,
                     "Standard flow",
@@ -1299,6 +2532,107 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
                 )
                 return
             self.disconnect_spindle()
+
+    def zero_force_reading(self) -> None:
+        if self.controller.running:
+            QtWidgets.QMessageBox.information(
+                self,
+                "X505A zero",
+                "Stop acquisition before zeroing the X505A reading.",
+            )
+            return
+        if self.force_command_active:
+            return
+        try:
+            config = self._save_x505a_config_from_ui()
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(
+                self,
+                "X505A configuration",
+                str(exc),
+            )
+            return
+        if not config.port:
+            QtWidgets.QMessageBox.information(
+                self,
+                "X505A zero",
+                "Select the X505A COM port first.",
+            )
+            return
+        choice = QtWidgets.QMessageBox.question(
+            self,
+            "Confirm X505A zero",
+            (
+                f"Send zero command 10 to {config.device_alias} on {config.port}?\n\n"
+                "Confirm that the sensor is at the intended zero-load state. "
+                "This does not run weight or digital calibration."
+            ),
+        )
+        if choice != QtWidgets.QMessageBox.Yes:
+            return
+
+        self.force_command_active = True
+        self.force_command_restore_start_enabled = self.start_button.isEnabled()
+        self.force_zero_button.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self.force_status_label.setText("Zeroing...")
+
+        def worker() -> None:
+            try:
+                with X505AClient(config) as client:
+                    reading = client.zero()
+                self.force_events.put(("zero_success", reading))
+            except Exception as exc:
+                self.force_events.put(
+                    ("zero_error", f"{type(exc).__name__}: {exc}")
+                )
+
+        self.force_command_thread = threading.Thread(
+            target=worker,
+            name="x505a-zero",
+            daemon=True,
+        )
+        self.force_command_thread.start()
+
+    def _poll_force_events(self) -> None:
+        while True:
+            try:
+                kind, payload = self.force_events.get_nowait()
+            except queue.Empty:
+                return
+            if kind == "zero_success" and isinstance(payload, ForceReading):
+                self.latest_force_reading = payload
+                self._update_force_badge()
+                unit_suffix = f" {payload.unit}" if payload.unit else ""
+                decimals = max(0, min(5, payload.decimal_places))
+                message = (
+                    f"X505A zero command completed; readback "
+                    f"{payload.value:.{decimals}f}{unit_suffix} "
+                    f"(raw {payload.raw_value})."
+                )
+                self.force_status_label.setText("Zero completed")
+                self._log(message)
+                QtWidgets.QMessageBox.information(self, "X505A zero", message)
+                self._finish_force_command()
+            elif kind == "zero_error":
+                message = str(payload)
+                self.force_status_label.setText("Zero failed")
+                self._log(f"X505A zero failed: {message}")
+                QtWidgets.QMessageBox.critical(
+                    self,
+                    "X505A zero failed",
+                    message,
+                )
+                self._finish_force_command()
+
+    def _finish_force_command(self) -> None:
+        self.force_command_active = False
+        self.force_command_thread = None
+        self.force_zero_button.setEnabled(not self.controller.running)
+        if not self.controller.running:
+            self.start_button.setEnabled(
+                self.force_command_restore_start_enabled
+            )
 
     def connect_spindle(self) -> None:
         try:
@@ -1363,11 +2697,17 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
             return
         self._run_spindle_command(device.stop, "Spindle stop command sent.")
 
-    def _run_spindle_command(self, command, success_message: str) -> None:
+    def _run_spindle_command(
+        self,
+        command: Callable[[], None],
+        success_message: str,
+        *,
+        on_success: Callable[[], None] | None = None,
+    ) -> None:
         def worker() -> None:
             try:
                 command()
-                self.spindle_events.put(("status", success_message))
+                self.spindle_events.put(("command_success", success_message, on_success))
             except Exception as exc:
                 self.spindle_events.put(("error", f"{type(exc).__name__}: {exc}"))
 
@@ -1382,6 +2722,7 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
                 device_id=base.serial.device_id,
                 timeout=base.serial.timeout,
                 write_timeout=base.serial.write_timeout,
+                inter_frame_interval_s=base.serial.inter_frame_interval_s,
             ),
             control=base.control,
             speed=base.speed,
@@ -1428,11 +2769,34 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
             if kind == "reading":
                 _kind, timestamp, reading, target_rpm, keepalive_enabled = event
                 self._handle_spindle_reading(timestamp, reading, target_rpm, keepalive_enabled)
+            elif kind == "command_success":
+                self.spindle_quality_label.setText(event[1])
+                self._log(event[1])
+                callback = event[2]
+                if callback is not None:
+                    try:
+                        callback()
+                    except Exception as exc:
+                        self.spindle_events.put(
+                            ("error", f"{type(exc).__name__}: {exc}")
+                        )
             elif kind == "status":
                 self.spindle_quality_label.setText(event[1])
                 self._log(event[1])
             elif kind == "error":
                 self.spindle_quality_label.setText(event[1])
+                if (
+                    self.multi_speed_workflow_run is not None
+                    and self.multi_speed_workflow_run.status
+                    not in {"completed", "failed", "emergency_stopped"}
+                ):
+                    self._finish_multi_speed_workflow(
+                        "failed",
+                        f"Multi-speed thermal flow failed: {event[1]}",
+                        stop_spindle=True,
+                        stop_acquisition=True,
+                        stop_delay_ms=0,
+                    )
                 if self.standard_workflow_run is not None and self.standard_workflow_run.status == "running":
                     self._finish_standard_workflow(
                         "failed",
@@ -1462,8 +2826,37 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         ]
         self.spindle_quality_label.setText(" / ".join(quality))
         self.spindle_plot_panel.append(timestamp, reading, self.spindle_plot_window.value())
+        multi_run = self.multi_speed_workflow_run
+        if multi_run is not None and multi_run.status not in {
+            "completed",
+            "failed",
+            "emergency_stopped",
+        }:
+            workflow_event = multi_run.update_speed(
+                timestamp,
+                reading.speed_rpm,
+                valid=reading.speed_ok,
+            )
+            if workflow_event is not None and workflow_event.kind == "initial_ramp_complete":
+                self._annotate_manifest_with_multi_speed_workflow("running")
+                self._log(
+                    f"Initial ramp reached {multi_run.current_stage.target_rpm} rpm; "
+                    "waiting for stable actual speed before warm-up timing."
+                )
+            elif workflow_event is not None and workflow_event.kind == "warmup_started":
+                self._annotate_manifest_with_multi_speed_workflow("running")
+                self._log(
+                    f"Stage {multi_run.stage_index + 1} actual speed is stable; "
+                    "minimum warm-up timing started."
+                )
+            elif workflow_event is not None and workflow_event.kind == "thermal_unstable":
+                self._close_thermal_balance_message()
+                self._annotate_manifest_with_multi_speed_workflow("running")
+                self._update_tag_capture_button()
+                self._log("Actual speed left tolerance; thermal-ready state was cleared.")
         if self.spindle_recorder is not None:
-            self.spindle_recorder.write(timestamp, reading, target_rpm, keepalive_enabled)
+            row = self.spindle_recorder.write(timestamp, reading, target_rpm, keepalive_enabled)
+            self.controller.append_tag_spindle_feedback(row)
 
     def _start_spindle_recording(self, run_dir: Path) -> None:
         self._stop_spindle_recording()
@@ -1519,6 +2912,8 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
             return max(0.1, self.accel_plot_window.value())
         if signal_type in TEMPERATURE_SIGNAL_TYPES:
             return max(0.1, self.temp_plot_window.value())
+        if signal_type == SignalType.FORCE:
+            return max(0.1, self.force_plot_window.value())
         return 10.0
 
     def _plot_y_range_for(self, signal_type: SignalType) -> tuple[float, float]:
@@ -1530,6 +2925,10 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
             minimum = self.temp_plot_min.value()
             maximum = self.temp_plot_max.value()
             label = "Temperature"
+        elif signal_type == SignalType.FORCE:
+            minimum = self.force_plot_min.value()
+            maximum = self.force_plot_max.value()
+            label = "Force"
         else:
             minimum, maximum = DEFAULT_Y_RANGES[signal_type]
             label = signal_type.label
@@ -1538,6 +2937,36 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         return (minimum, maximum)
 
     def stop_acquisition(self) -> None:
+        if (
+            self.multi_speed_workflow_pending_config is not None
+            or self.multi_speed_workflow_waiting_for_settle
+        ):
+            self.multi_speed_workflow_pending_config = None
+            self.multi_speed_workflow_waiting_for_settle = False
+            if self.spindle_device is not None:
+                self._run_spindle_command(
+                    self.spindle_device.stop,
+                    "Multi-speed thermal flow spindle stop command sent.",
+                )
+            self._restore_standard_workflow_controls()
+            self._request_acquisition_stop(
+                "Multi-speed thermal flow stopped manually during settle."
+            )
+            return
+        multi_run = self.multi_speed_workflow_run
+        if multi_run is not None and multi_run.status not in {
+            "completed",
+            "failed",
+            "emergency_stopped",
+        }:
+            self._finish_multi_speed_workflow(
+                "failed",
+                "Multi-speed thermal flow stopped manually.",
+                stop_spindle=True,
+                stop_acquisition=True,
+                stop_delay_ms=0,
+            )
+            return
         if self.standard_workflow_pending_config is not None or self.standard_workflow_waiting_for_settle:
             self.standard_workflow_pending_config = None
             self.standard_workflow_waiting_for_settle = False
@@ -1588,13 +3017,20 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
     def _settings_for_signal_type(
         self,
         signal_type: SignalType,
-    ) -> AccelerationSettings | TemperatureRtdSettings | TemperatureNtcSettings:
+    ) -> (
+        AccelerationSettings
+        | TemperatureRtdSettings
+        | TemperatureNtcSettings
+        | ForceSettings
+    ):
         if signal_type == SignalType.ACCELERATION:
             return self._acceleration_settings()
         if signal_type == SignalType.TEMPERATURE_RTD:
             return self._temperature_settings()
         if signal_type == SignalType.TEMPERATURE_NTC:
             return self._temperature_ntc_settings()
+        if signal_type == SignalType.FORCE:
+            return self._force_settings()
         raise ValueError(f"Unsupported signal type: {signal_type}")
 
     def _acceleration_settings(self) -> AccelerationSettings:
@@ -1658,6 +3094,53 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         save_temperature_card_config(self.temperature_card_config_path, config)
         self.temperature_card_config = config
         return temperature_ntc_settings_from_config(config)
+
+    def _x505a_config_from_ui(self) -> X505AConfig:
+        base = self.x505a_config
+        return X505AConfig(
+            model=base.model,
+            device_alias=base.device_alias,
+            port=self.force_port_combo.currentText().strip(),
+            slave_id=self.force_slave_id.value(),
+            baudrate=self.force_baudrate.value(),
+            data_bits=base.data_bits,
+            parity=base.parity,
+            stop_bits=base.stop_bits,
+            timeout_s=base.timeout_s,
+            inter_frame_interval_s=base.inter_frame_interval_s,
+            backup_root=base.backup_root,
+        )
+
+    def _save_x505a_config_from_ui(self) -> X505AConfig:
+        config = self._x505a_config_from_ui()
+        save_x505a_config(self.x505a_config_path, config)
+        self.x505a_config = config
+        return config
+
+    def _force_settings(self) -> ForceSettings:
+        minimum = self.force_plot_min.value()
+        maximum = self.force_plot_max.value()
+        if minimum >= maximum:
+            raise ValueError("Force plot Y min must be smaller than Y max.")
+        config = self._save_x505a_config_from_ui()
+        return ForceSettings(
+            sample_rate_hz=self.force_rate.value(),
+            segment_samples=self.force_samples.value(),
+            segment_seconds=self.force_samples.value() / self.force_rate.value(),
+            min_value=minimum,
+            max_value=maximum,
+            model=config.model,
+            device_alias=config.device_alias,
+            port=config.port,
+            slave_id=config.slave_id,
+            baudrate=config.baudrate,
+            data_bits=config.data_bits,
+            parity=config.parity,
+            stop_bits=config.stop_bits,
+            timeout_s=config.timeout_s,
+            inter_frame_interval_s=config.inter_frame_interval_s,
+            backup_root=config.backup_root,
+        )
 
     def _experiment_record(self) -> ExperimentRecord:
         target_speed = self._optional_float(self.target_speed_edit, "Target rpm")
@@ -1729,19 +3212,112 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
 
     def _poll_events(self) -> None:
         self._poll_spindle_events()
+        self._poll_force_events()
         try:
             while True:
                 event = self.controller.events.get_nowait()
-                if event.kind == "data" and event.payload:
+                if event.kind == "temperature_data" and event.payload:
+                    self._handle_workflow_temperature_data(event.payload)
+                elif event.kind == "force_data" and event.payload:
+                    self._handle_force_data(event.payload)
+                elif event.kind == "data" and event.payload:
                     self._handle_data_event(event.group, event.payload)
                 elif event.kind == "error":
                     self._log(f"ERROR [{event.group}] {event.message}")
                     if event.payload and event.payload.get("traceback"):
                         self._log(event.payload["traceback"])
+                    if event.group == "tag_capture":
+                        self.tag_capture_started_at = None
+                        self.tag_capture_finishing = False
+                        self.tag_capture_timer.stop()
+                        self.standard_tag_status_label.setText("Save failed")
+                        self._update_tag_capture_button()
+                        multi_run = self.multi_speed_workflow_run
+                        if multi_run is not None and multi_run.status in {"capturing", "saving"}:
+                            self._finish_multi_speed_workflow(
+                                "failed",
+                                f"Multi-speed tag save failed: {event.message}",
+                                stop_spindle=True,
+                                stop_acquisition=True,
+                                stop_delay_ms=0,
+                            )
+                    elif (
+                        event.group == SignalType.TEMPERATURE_NTC.value
+                        and self.multi_speed_workflow_run is not None
+                        and self.multi_speed_workflow_run.status
+                        not in {"completed", "failed", "emergency_stopped"}
+                    ):
+                        self._finish_multi_speed_workflow(
+                            "failed",
+                            f"Thermal NTC acquisition failed: {event.message}",
+                            stop_spindle=True,
+                            stop_acquisition=True,
+                            stop_delay_ms=0,
+                        )
                     QtWidgets.QMessageBox.critical(self, "Acquisition error", event.message)
                 elif event.kind == "saved":
                     self.recorded_segment_count += 1
                     self.last_recorded_segment_count = self.recorded_segment_count
+                    self._log(event.message)
+                elif event.kind == "tag_saved":
+                    self._log(event.message)
+                elif event.kind == "tag_started":
+                    self._log(event.message)
+                elif event.kind == "tag_finishing":
+                    self._log(event.message)
+                elif event.kind == "tag_completed":
+                    self.tag_capture_started_at = None
+                    self.tag_capture_finishing = False
+                    self.tag_capture_timer.stop()
+                    if event.payload and event.payload.get("tag_dir"):
+                        self.tag_capture_dir = Path(event.payload["tag_dir"])
+                    tag_status = (event.payload or {}).get("status", "completed")
+                    if tag_status == "completed":
+                        self.standard_tag_progress.setValue(1000)
+                        self.standard_tag_status_label.setText("Saved — ready for next tag")
+                    else:
+                        self.standard_tag_status_label.setText(f"Saved ({tag_status})")
+                    multi_run = self.multi_speed_workflow_run
+                    if multi_run is not None and multi_run.status in {"capturing", "saving"}:
+                        if tag_status == "completed":
+                            workflow_event = multi_run.complete_capture(
+                                time.monotonic(),
+                                str(self.tag_capture_dir or ""),
+                            )
+                            self._annotate_manifest_with_multi_speed_workflow(
+                                "completed" if workflow_event.kind == "complete" else "running"
+                            )
+                            if workflow_event.kind == "set_speed" and workflow_event.stage is not None:
+                                self._send_multi_speed_workflow_stage(workflow_event.stage)
+                                self.standard_tag_progress.setValue(0)
+                                self.standard_tag_status_label.setText(
+                                    "Stage saved — warming next target"
+                                )
+                            elif workflow_event.kind == "set_final_ramp_speed":
+                                self._send_multi_speed_final_ramp_command()
+                                self.standard_tag_status_label.setText(
+                                    "Final stage saved - controlled ramp-down"
+                                )
+                            elif workflow_event.kind == "complete":
+                                self._finish_multi_speed_workflow(
+                                    "completed",
+                                    "Multi-speed thermal flow completed.",
+                                    stop_spindle=True,
+                                    stop_acquisition=True,
+                                    stop_delay_ms=max(
+                                        100,
+                                        self.spindle_config.ui.poll_interval_ms,
+                                    ),
+                                )
+                        else:
+                            self._finish_multi_speed_workflow(
+                                "failed",
+                                f"Multi-speed stage capture ended with status {tag_status}.",
+                                stop_spindle=True,
+                                stop_acquisition=True,
+                                stop_delay_ms=0,
+                            )
+                    self._update_tag_capture_button()
                     self._log(event.message)
                 elif event.kind == "recording_started":
                     if self.recording_started_at is None:
@@ -1763,6 +3339,8 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
 
     def _finish_monitoring(self) -> None:
         run_dir = self.recording_run_dir
+        self._interrupt_tag_capture()
+        self._close_thermal_balance_message()
         self._stop_spindle_recording()
         final_segments = self.last_recorded_segment_count
         if run_dir is not None and final_segments:
@@ -1772,11 +3350,16 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         self.recording_run_dir = None
         self.standard_workflow_pending_config = None
         self.standard_workflow_waiting_for_settle = False
+        self.multi_speed_workflow_pending_config = None
+        self.multi_speed_workflow_waiting_for_settle = False
         self.start_button.setEnabled(True)
+        self.force_zero_button.setEnabled(not self.force_command_active)
         self.trigger_button.setEnabled(False)
         self.stop_button.setEnabled(False)
         self._set_standard_workflow_inputs_enabled(True)
         self.standard_start_button.setEnabled(True)
+        self.multi_speed_start_button.setEnabled(True)
+        self.standard_tag_button.setEnabled(False)
         self.standard_emergency_button.setEnabled(self.spindle_device is not None)
         if self.spindle_device is not None:
             self.spindle_set_button.setEnabled(True)
@@ -1784,6 +3367,13 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         if self.standard_workflow_run is not None and self.standard_workflow_run.status != "running":
             self.standard_workflow_run = None
             self.standard_workflow_run_dir = None
+        if (
+            self.multi_speed_workflow_run is not None
+            and self.multi_speed_workflow_run.status
+            in {"completed", "failed", "emergency_stopped"}
+        ):
+            self.multi_speed_workflow_run = None
+            self.multi_speed_workflow_run_dir = None
         status = "Ready"
         if final_segments:
             status = f"Ready | last segments {final_segments}"
@@ -1827,6 +3417,39 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
         else:
             self.status_label.setText(text)
         self.statusBar().showMessage(text)
+
+    def _handle_workflow_temperature_data(self, payload: dict) -> None:
+        run = self.multi_speed_workflow_run
+        if run is None or run.status in {"completed", "failed", "emergency_stopped"}:
+            return
+        channels = [str(channel) for channel in payload.get("channels", [])]
+        try:
+            channel_index = channels.index(run.config.temperature_channel)
+        except ValueError:
+            return
+        values = np.asarray(payload.get("data", []), dtype=float)
+        if channel_index >= values.size:
+            return
+        value = float(values[channel_index])
+        if not np.isfinite(value):
+            return
+        timestamp = float(payload.get("timestamp_monotonic") or time.monotonic())
+        run.append_temperature(timestamp, value)
+
+    def _handle_force_data(self, payload: dict) -> None:
+        try:
+            reading = ForceReading(
+                value=float(payload["value"]),
+                raw_value=int(payload["raw_value"]),
+                unit=str(payload.get("unit") or ""),
+                decimal_places=int(payload["decimal_places"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            return
+        if not np.isfinite(reading.value):
+            return
+        self.latest_force_reading = reading
+        self._update_force_badge()
 
     def _handle_data_event(self, group: str, payload: dict) -> None:
         signal_type = SignalType(group)
@@ -1907,6 +3530,37 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
             f"color: {colors[1]}; font-size: 18pt; font-weight: 900; }}"
         )
 
+    def _update_force_badge(self) -> None:
+        if not hasattr(self, "current_force_label"):
+            return
+        reading = self.latest_force_reading
+        if reading is None:
+            self.current_force_label.setText("Force --")
+            self.current_force_label.setToolTip(
+                "No X505A force reading received yet."
+            )
+            self.current_force_label.setStyleSheet(
+                "QLabel#forceBadge { padding: 8px 12px; border: 2px solid #94a3b8; "
+                "border-radius: 5px; background: #e2e8f0; color: #172033; "
+                "font-size: 18pt; font-weight: 900; }"
+            )
+            return
+        unit_suffix = f" {reading.unit}" if reading.unit else ""
+        decimals = max(0, min(5, reading.decimal_places))
+        self.current_force_label.setText(
+            f"Force {reading.value:.{decimals}f}{unit_suffix}"
+        )
+        self.current_force_label.setToolTip(
+            f"Raw int32: {reading.raw_value}\n"
+            f"Decimal places: {reading.decimal_places}\n"
+            f"Unit: {reading.unit or '(none)'}"
+        )
+        self.current_force_label.setStyleSheet(
+            "QLabel#forceBadge { padding: 8px 12px; border: 2px solid #2563eb; "
+            "border-radius: 5px; background: #dbeafe; color: #1e3a8a; "
+            "font-size: 18pt; font-weight: 900; }"
+        )
+
     def _redraw_plots(self) -> None:
         for signal_type in list(self.plot_dirty):
             self.plot_panels[signal_type].update_buffers(
@@ -1919,6 +3573,14 @@ class DataCollectorQtApp(QtWidgets.QMainWindow):
     def closeEvent(self, event: QtCore.QEvent) -> None:
         self.status_label.setText("Closing")
         self._save_channel_defaults()
+        try:
+            self._save_x505a_config_from_ui()
+        except Exception as exc:
+            self._log(f"X505A config save failed: {type(exc).__name__}: {exc}")
+        if self.force_command_thread and self.force_command_thread.is_alive():
+            self.force_command_thread.join(
+                timeout=max(1.0, self.x505a_config.timeout_s + 0.5)
+            )
         if self.spindle_device is not None and self.spindle_device.target_rpm > 0:
             choice = QtWidgets.QMessageBox.question(
                 self,
@@ -2140,7 +3802,12 @@ class PlotPanel(QtWidgets.QWidget):
         plot_widget.setMenuEnabled(False)
         plot_widget.enableAutoRange(x=False, y=False)
         pen_color = plot_color_for_channel(channel)
-        pen_width = 3.0 if self.signal_type in TEMPERATURE_SIGNAL_TYPES else 1.0
+        if self.signal_type in TEMPERATURE_SIGNAL_TYPES:
+            pen_width = 3.0
+        elif self.signal_type == SignalType.FORCE:
+            pen_width = 2.0
+        else:
+            pen_width = 1.0
         curve_kwargs = {"pen": pg.mkPen(pen_color, width=pen_width)}
         curve_a = plot_widget.plot(**curve_kwargs)
         curve_b = plot_widget.plot(**curve_kwargs)
@@ -2263,6 +3930,10 @@ class PlotBuffer:
     def __init__(self, unit: str) -> None:
         self.unit = unit
         self.latest_value: float | None = None
+        self.resampler = StreamingAntiAliasResampler()
+        self.output_sample_rate_hz = 0.0
+        self.passband_hz = 0.0
+        self.window_s = 0.0
         self.capacity = 0
         self.x = np.array([], dtype=np.float64)
         self.y = np.array([], dtype=np.float64)
@@ -2282,11 +3953,27 @@ class PlotBuffer:
         latest_value = float(values[-1])
         if np.isfinite(latest_value):
             self.latest_value = latest_value
-        target_capacity = self._target_capacity(time_s, window_s, source_sample_rate_hz, max_points)
-        if target_capacity != self.capacity:
-            self._resize(target_capacity, window_s)
 
-        display_values = self._decimate(time_s, values, window_s)
+        filter_changed = self.resampler.configure(
+            source_sample_rate_hz,
+            max_points / window_s,
+        )
+        self.output_sample_rate_hz = self.resampler.output_sample_rate_hz
+        self.passband_hz = self.resampler.passband_hz
+        self.window_s = window_s
+        target_capacity = self._target_capacity(
+            window_s,
+            self.output_sample_rate_hz,
+            max_points,
+        )
+        if filter_changed or target_capacity != self.capacity:
+            self._resize(
+                target_capacity,
+                self.output_sample_rate_hz,
+                preserve=not filter_changed,
+            )
+
+        display_values = self.resampler.process(values)
         if not len(display_values):
             return
         self._append_to_ring(display_values)
@@ -2310,42 +3997,40 @@ class PlotBuffer:
 
     def _target_capacity(
         self,
-        time_s: np.ndarray,
         window_s: float,
-        source_sample_rate_hz: float,
+        output_sample_rate_hz: float,
         max_points: int,
     ) -> int:
-        input_rate = source_sample_rate_hz
-        if len(time_s) > 1:
-            dt = np.diff(time_s)
-            median_dt = float(np.median(dt[dt > 0])) if np.any(dt > 0) else 0.0
-            if median_dt > 0:
-                input_rate = 1.0 / median_dt
-        return max(2, min(max_points, int(np.ceil(window_s * input_rate))))
+        return max(
+            2,
+            min(max_points, int(np.ceil(window_s * output_sample_rate_hz))),
+        )
 
-    def _resize(self, capacity: int, window_s: float) -> None:
+    def _resize(
+        self,
+        capacity: int,
+        output_sample_rate_hz: float,
+        *,
+        preserve: bool,
+    ) -> None:
         old_segments = self.display_segments()
-        old_values = np.concatenate([segment[1] for segment in old_segments]) if old_segments else np.array([])
+        old_values = (
+            np.concatenate([segment[1] for segment in old_segments])
+            if preserve and old_segments
+            else np.array([])
+        )
 
         self.capacity = capacity
-        self.x = np.linspace(-window_s, 0.0, capacity, dtype=np.float64)
+        self.x = (
+            np.arange(-capacity + 1, 1, dtype=np.float64)
+            / output_sample_rate_hz
+        )
         self.y = np.empty(capacity, dtype=np.float64)
         self.start = 0
         self.count = 0
 
         if len(old_values):
             self._append_to_ring(old_values[-capacity:])
-
-    def _decimate(self, time_s: np.ndarray, values: np.ndarray, window_s: float) -> np.ndarray:
-        desired_rate = self.capacity / window_s
-        input_rate = desired_rate
-        if len(time_s) > 1:
-            dt = np.diff(time_s)
-            median_dt = float(np.median(dt[dt > 0])) if np.any(dt > 0) else 0.0
-            if median_dt > 0:
-                input_rate = 1.0 / median_dt
-        stride = max(1, int(np.ceil(input_rate / desired_rate)))
-        return np.asarray(values[::stride], dtype=np.float64)
 
     def _append_to_ring(self, values: np.ndarray) -> None:
         if not len(values):
@@ -2391,6 +4076,8 @@ def plot_channel_label(signal_type: SignalType, channel: str) -> str:
         return f"NTC {channel}"
     if signal_type == SignalType.TEMPERATURE_RTD:
         return f"RTD {channel}"
+    if signal_type == SignalType.FORCE:
+        return f"Force {channel}"
     return channel
 
 
@@ -2399,6 +4086,8 @@ def plot_channel_sort_key(channel: str) -> tuple[int, str]:
         return (0, channel)
     if channel.startswith("RTD "):
         return (1, channel)
+    if channel.startswith("Force "):
+        return (0, channel)
     return (0, channel)
 
 
@@ -2407,6 +4096,8 @@ def plot_color_for_channel(channel: str) -> str:
         return "#b42318"
     if channel.startswith("RTD "):
         return "#0f766e"
+    if channel.startswith("Force "):
+        return "#2563eb"
     return "#1f77b4"
 
 
@@ -2426,7 +4117,18 @@ def plot_title(channel: str, buffer: PlotBuffer) -> str:
         return channel
     if channel.startswith(("NTC ", "RTD ")):
         return f"{channel} | {buffer.latest_value:.1f} {buffer.unit}"
-    return channel
+    if channel.startswith("Force "):
+        unit_suffix = f" {buffer.unit}" if buffer.unit else ""
+        return f"{channel} | {buffer.latest_value:.3f}{unit_suffix}"
+    output_rate = format_plot_frequency(buffer.output_sample_rate_hz)
+    passband = format_plot_frequency(buffer.passband_hz)
+    return f"{channel} | plot {output_rate} | AA <= {passband} | {buffer.window_s:.3f} s"
+
+
+def format_plot_frequency(frequency_hz: float) -> str:
+    if frequency_hz >= 1000.0:
+        return f"{frequency_hz / 1000.0:.2f} kHz"
+    return f"{frequency_hz:.0f} Hz"
 
 
 def format_elapsed(seconds: float) -> str:

@@ -9,6 +9,7 @@ class SignalType(str, Enum):
     ACCELERATION = "acceleration"
     TEMPERATURE_NTC = "temperature_ntc"
     TEMPERATURE_RTD = "temperature_rtd"
+    FORCE = "force"
 
     @property
     def label(self) -> str:
@@ -16,6 +17,8 @@ class SignalType(str, Enum):
             return "Vibration"
         if self in (SignalType.TEMPERATURE_NTC, SignalType.TEMPERATURE_RTD):
             return "Temperature"
+        if self == SignalType.FORCE:
+            return "Force"
         return self.value
 
     @property
@@ -26,6 +29,8 @@ class SignalType(str, Enum):
             return "degC"
         if self == SignalType.TEMPERATURE_NTC:
             return "degC"
+        if self == SignalType.FORCE:
+            return ""
         return ""
 
 
@@ -90,6 +95,23 @@ class TemperatureNtcSettings(SignalAcquisitionSettings):
 
 
 @dataclass(frozen=True)
+class ForceSettings(SignalAcquisitionSettings):
+    model: str = "X505A"
+    device_alias: str = "x505a_1"
+    port: str = ""
+    slave_id: int = 1
+    baudrate: int = 19200
+    data_bits: int = 8
+    parity: str = "N"
+    stop_bits: float = 1.0
+    timeout_s: float = 0.5
+    inter_frame_interval_s: float = 0.005
+    backup_root: Path = Path("data/device_backups/x505a")
+    unit: str = ""
+    decimal_places: int = 0
+
+
+@dataclass(frozen=True)
 class AcquisitionGroup:
     signal_type: SignalType
     channels: list[ChannelSelection]
@@ -106,6 +128,11 @@ class AcquisitionGroup:
     @property
     def visualize_channels(self) -> list[str]:
         return [channel.physical_name for channel in self.channels if channel.visualize]
+
+    @property
+    def unit(self) -> str:
+        settings_unit = str(getattr(self.settings, "unit", "") or "")
+        return settings_unit or self.signal_type.unit
 
 
 @dataclass(frozen=True)

@@ -4,10 +4,11 @@ This document is written in a quickstart style: start with the shortest useful
 examples, then use the function reference when you need exact inputs, outputs,
 and side effects.
 
-NIDataCollector has three independent hardware boundaries:
+NIDataCollector has four independent hardware boundaries:
 
 - NI cDAQ: NI 9234 vibration and NI 9216 RTD temperature acquisition.
 - DAMX-8013: two NTC temperature channels over Modbus RTU.
+- X505A: one signed tension/compression force channel over Modbus RTU.
 - Spindle controller: serial speed control plus speed/current feedback.
 
 The public API is split into these layers:
@@ -17,6 +18,7 @@ nidata_collector.config          Shared data models
 nidata_collector.ui.startup_config  Qt startup defaults
 nidata_collector.hardware.ni     NI discovery and reservation
 nidata_collector.hardware.damx8013  DAMX-8013 protocol and serial client
+nidata_collector.hardware.x505a     X505A force SDK
 nidata_collector.hardware.spindle   Spindle protocol, control, telemetry
 nidata_collector.core.engine     Monitoring, live events, recording trigger
 nidata_collector.core.storage    Run folders, compressed segments, summaries, trends
@@ -141,8 +143,12 @@ Top-level sections:
 | `temperature.rtd` | RTD-only excitation, R0, RTD type, and wiring. |
 | `temperature.ntc.config_path` | Path to the DAMX-8013 device config. |
 | `spindle` | Path to the spindle device config, default target rpm, and spindle plot window. |
+| `force` | X505A config path, 10 Hz/100 sample defaults, and force plot window/Y range. |
+| `standard_flow` | Existing fixed stepped-flow defaults plus nested `multi_speed_thermal` stage and thermal-balance defaults. |
 | `record` | Metadata placeholders shown on the Record tab. |
 | `channel_metadata` | Per-physical-channel default values for the channel Meta dialog. |
+
+The default vibration plot Y range is `-0.5 g` to `+0.5 g`; runtime UI edits still override it.
 
 Load it from Python:
 
@@ -154,6 +160,7 @@ root = Path.cwd()
 startup = load_startup_config(root / "config" / "app_startup.json")
 temperature_card_path = resolve_startup_path(root, startup.temperature.ntc.config_path)
 spindle_config_path = resolve_startup_path(root, startup.spindle.config_path)
+x505a_config_path = resolve_startup_path(root, startup.force.config_path)
 ```
 
 `channel_metadata` is keyed by the exact physical channel name shown in the
@@ -193,6 +200,20 @@ Temperature sample rate and segment size are initialized from
 current common temperature acquisition values back into `temperature_card.json`
 before creating `TemperatureNtcSettings`.
 
+### X505A device config
+
+File: `config/x505a.json`
+
+| Key | Meaning |
+| --- | --- |
+| `device_alias` | Stable alias used by the channel name and backup folder. |
+| `port` | Editable COM port. Empty is allowed in the file but connection then fails clearly. |
+| `slave_id` | Modbus RTU slave id, default 1. |
+| `baudrate` | Default 19200. |
+| `data_bits`, `parity`, `stop_bits` | Fixed as 8N1. |
+| `timeout_s`, `inter_frame_interval_s` | Serial response timeout and minimum frame interval. |
+| `backup_root` | Root for versioned calibration-parameter JSON backups. |
+
 ### Spindle device config
 
 File: `config/spindle_control.json`
@@ -204,7 +225,7 @@ Important sections:
 
 | Section | Purpose |
 | --- | --- |
-| `serial` | COM port, baudrate, device id, read/write timeouts. |
+| `serial` | COM port, baudrate, device id, read/write timeouts, and `inter_frame_interval_s`. |
 | `control` | Protocol addresses/opcodes for speed setpoint, run enable, and run mode. |
 | `signals.speed` | Speed feedback register, response id, scale, fallback, deadband. |
 | `signals.current` | Current feedback register, response id, scale, fallback, deadband. |
@@ -234,6 +255,7 @@ from nidata_collector.config import (
 | `SignalType.ACCELERATION` | `Vibration` | `g` | NI 9234 |
 | `SignalType.TEMPERATURE_RTD` | `Temperature` | `degC` | NI 9216 |
 | `SignalType.TEMPERATURE_NTC` | `Temperature` | `degC` | DAMX-8013 |
+| `SignalType.FORCE` | `Force` | device UNIT register | X505A |
 
 ### ChannelSelection
 
@@ -325,6 +347,9 @@ r_kohms: float = 10.0
 b_value: int = 3950
 sync_parameters_on_start: bool = True
 ```
+
+Additional force fields include the X505A alias/serial settings, backup root,
+and the unit/decimal metadata learned when the worker connects.
 
 ### RunConfiguration
 
@@ -507,6 +532,19 @@ Errors:
 - Raises if no Save channel is selected.
 - Raises if recording has already been triggered.
 
+### start_tag_capture / stop_tag_capture
+
+```python
+tag_dir = controller.start_tag_capture(
+    duration_s=60.0,
+    workflow_context={"stage_index": 2, "target_rpm": 3000},
+)
+# Update UI progress while acquisition continues.
+controller.stop_tag_capture(status="completed")
+```
+
+Tag capture is available after `trigger_recording()`. It mirrors the selected Save channels without opening another hardware task. Optional `workflow_context` is written into `tag_manifest.json`. `stop_tag_capture()` switches the tag to its flush phase; a `tag_completed` event is emitted only after all tag writers are closed. Passing `status="interrupted"` preserves a partial window during manual stop or emergency stop.
+
 ### stop
 
 ```python
@@ -572,8 +610,13 @@ Common `kind` values:
 | `started` | none |
 | `status` | human-readable status in `message` |
 | `data` | live plot data |
+| `temperature_data` | all read NTC channel values and their monotonic sample timestamp; independent of Plot selection |
 | `recording_started` | `{"run_dir": "..."}` |
 | `saved` | `{"csv": "...", "json": "..."}` |
+| `tag_started` | `{"tag_dir": "...", "duration_s": 60.0}` |
+| `tag_saved` | one tagged raw segment path |
+| `tag_finishing` | tag directory and completion/interruption status |
+| `tag_completed` | tag directory and final status |
 | `error` | optional traceback |
 | `stopped` | none |
 
@@ -718,7 +761,68 @@ Acquisition behavior:
 - NTC failures do not stop spindle control and do not automatically stop NI
   groups unless the selected run has no remaining active groups.
 
-## 8. Spindle API
+## 8. X505A Force SDK
+
+Import path:
+
+```python
+from pathlib import Path
+
+from nidata_collector.hardware.x505a import (
+    ForceReading,
+    X505AClient,
+    X505AConfig,
+    load_x505a_config,
+    save_x505a_config,
+)
+```
+
+### Read force
+
+```python
+config = load_x505a_config(Path("config/x505a.json"))
+with X505AClient(config) as client:
+    reading = client.read_force()
+    print(
+        reading.value,
+        reading.unit,
+        reading.raw_value,
+        reading.decimal_places,
+    )
+```
+
+`ForceReading` contains the signed engineering value, raw `int32`, UNIT
+mapping, and DCPT decimal count. Connection reads CHL to determine register
+word order and rejects PTC values other than 0 without changing the device.
+
+### Explicit display zero
+
+```python
+with X505AClient(config) as client:
+    zeroed = client.zero()
+```
+
+`zero()` writes 32-bit integer 10 to address 3000 with function 0x10, waits
+approximately 150 ms, and reads the force once. It does not require the
+readback to be exactly zero. It never writes calibration weight address 3002
+or calibration-save value 20.
+
+### Manual calibration-parameter backup
+
+```python
+with X505AClient(config) as client:
+    backup_path = client.backup_calibration_parameters(reason="before_service")
+```
+
+The method reads UNIT, DCPT, HDZ, HDF, CAL, ZEP, RAG, NL1 and U01/F01 through
+U40/F40, then writes a versioned JSON file under
+`data/device_backups/x505a/<device_alias>/`. It performs no writes and is never
+called automatically by connect, read, zero, or acquisition startup.
+
+The SDK intentionally has no weight calibration, digital calibration, or
+restore API in this version.
+
+## 9. Spindle API
 
 Import path:
 
@@ -751,6 +855,7 @@ Validation rules:
 
 - COM port must not be empty.
 - Baudrate and timeouts must be positive.
+- `inter_frame_interval_s` must be non-negative. Every outbound read/write frame observes this minimum interval, and incomplete serial writes raise `SpindleProtocolError`.
 - `max_rpm` must be greater than `min_run_rpm`.
 - UI poll/keepalive/plot intervals must be positive.
 
@@ -775,7 +880,7 @@ finally:
 | --- | --- | --- | --- |
 | `connect()` | none | none | Opens the serial port. |
 | `close()` | none | none | Closes the serial port. |
-| `set_speed_rpm(rpm, prepare=True)` | rpm float/int | none | Optionally writes control mode prep, then run enable and speed setpoint. |
+| `set_speed_rpm(rpm, prepare=True)` | rpm float/int | none | With `prepare=True`, writes control mode prep, run enable, and speed setpoint. With `prepare=False` on an already-running spindle, writes only the new speed setpoint. |
 | `stop()` | none | none | Writes 0 rpm, run disable, and configured run mode. |
 | `keepalive()` | none | bool | Rewrites run enable and current target rpm when target rpm is positive. |
 | `read()` | none | `SpindleReading` | Reads speed/current feedback. Uses last value as fallback on read failure. |
@@ -835,7 +940,7 @@ CSV columns:
 sample_index,time_s,target_rpm,actual_speed_rpm,current_a,speed_ok,current_ok,keepalive_enabled
 ```
 
-## 9. Storage API and Output Format
+## 10. Storage API and Output Format
 
 Import path:
 
@@ -873,10 +978,22 @@ data/runs/run_YYYYMMDD_HHMMSS/
     summary_overview.png
   spindle_telemetry.csv
   spindle_telemetry.json
+  tags/
+    tag_0001_YYYYMMDD_HHMMSS/
+      tag_manifest.json
+      alignment.csv
+      raw/
+        acceleration_25600Hz_256000samples/
+          ...npz.xz
+        temperature_ntc_10Hz_100samples/
+          ...npz.xz
+        spindle_feedback.csv
 ```
 
 Exact group folder names depend on `signal_type`, `sample_rate_hz`, and
 `segment_samples`.
+
+Each `alignment.csv` row gives the tagged file, original data/index location, signal and channels, sample rate/count, and inclusive original sample/time start and end. Tagged vibration/temperature `.npz.xz` files retain the original run's `sample_start_index` and `time_s`; `spindle_feedback.csv` retains the original telemetry `sample_index` and `time_s`.
 
 ### manifest.json
 
@@ -960,6 +1077,9 @@ Signal columns use these patterns:
 - `temperature_rtd__<sensor_or_channel>__mean`
 - `temperature_rtd__<sensor_or_channel>__max`
 - `temperature_rtd__<sensor_or_channel>__min`
+- `force__<sensor_or_channel>__mean`
+- `force__<sensor_or_channel>__max`
+- `force__<sensor_or_channel>__min`
 - `spindle_speed__mean`, `spindle_speed__max`, `spindle_speed__min`
 - `spindle_current__mean`, `spindle_current__max`, `spindle_current__min`
 
@@ -968,14 +1088,17 @@ Signal columns use these patterns:
 `postprocess_run_outputs(run_dir)` creates `trends/summary_overview.png` from
 `segment_summary.csv`.
 
-The overview image contains four stacked comparison plots:
+Without force data, the overview image keeps four stacked comparison plots:
 
 - vibration channels: `mean_abs`
 - temperature channels: `mean`, with NTC before RTD
 - spindle speed mean
 - spindle current mean
 
-## 10. Qt UI Entry Points
+When force data exists, a `Force mean` panel using the recorded device unit is
+inserted between temperature and spindle speed, producing five stacked plots.
+
+## 11. Qt UI Entry Points
 
 Import path:
 
@@ -1003,20 +1126,30 @@ DataCollectorQtApp(initial_refresh: bool = True)
 
 Arguments:
 
-- `initial_refresh`: if true, immediately refresh NI and DAMX-8013 channel
+- `initial_refresh`: if true, immediately refresh NI, DAMX-8013, and configured X505A channel
   rows. Pass false for headless UI smoke tests.
 
 UI behavior:
 
-- `Refresh`: reloads hardware channel rows. DAMX-8013 rows come from the
-  configured `temperature.ntc.config_path`.
+- `Refresh`: reloads hardware channel rows. DAMX-8013 and X505A rows come from
+  their configured device files.
 - `Start`: starts live monitoring only.
 - `Trigger`: creates a run folder and starts saving selected Save channels.
+- `Tag Next 1 Min（埋标签）`: during a standard run, duplicates the next 60 seconds of selected raw channels and spindle feedback, shows progress, and becomes available again after the tag is flushed.
+- `Multi-speed thermal`: accepts any ordered number of target-speed stages. The first target is approached with dedicated start/step/transition-hold settings, without overshoot, before its warm-up timer starts. The first stage defaults to six minutes of minimum warm-up and later stages default to the minimum allowed two minutes. After the final capture is saved, the spindle ramps down in 500 rpm steps to 500 rpm, using the configured transition hold after valid actual speed reaches each step, before the final stop command.
+- Multi-speed target commands are marked sent only after the command worker succeeds. If actual speed does not enter tolerance within `speed_reach_timeout_s` (default 20 seconds), the current setpoint is resent up to `speed_command_max_retries` times (default 2); exhaustion fails the run and requests a spindle/acquisition stop.
+- Intermittent invalid speed reads retain the last valid value. Capture is blocked only when valid speed is out of tolerance or no valid speed feedback arrives within `speed_feedback_stale_s`.
+- The selected saved NTC channel must satisfy the rolling absolute temperature-rate limit once to qualify the stage. Qualification remains latched while the operator continues warming; the dialog reports stage number, target speed, warm-up time, current temperature, and signed temperature rate.
+- After qualification the operator can start capture later. If the current rate is unavailable or outside the limit, the UI asks whether to capture anyway, and the tag manifest records both the first-balance and capture-start temperature rates.
+- A multi-speed run advances only after the current tag emits `tag_completed`; the continuously recorded parent run includes speed transitions, all warm-up periods, operator waiting time, and each capture window.
 - `Stop`: stops workers and flushes partial segments.
 - Temperature plot tab combines NTC and RTD. NTC curves are ordered first.
 - The large NTC badge is safety-oriented and uses only NTC temperatures.
+- The Force tab exposes COM/slave/baud, 10 Hz/100 sample acquisition defaults,
+  a 60 second plot, manual Y limits, and display zero. Zero is disabled while
+  acquisition is running and requires confirmation.
 
-## 11. Common Recipes
+## 12. Common Recipes
 
 ### Read DAMX-8013 temperatures once
 
@@ -1072,6 +1205,17 @@ finally:
     device.close()
 ```
 
+### Read X505A force once
+
+```python
+from pathlib import Path
+from nidata_collector.hardware.x505a import X505AClient, load_x505a_config
+
+config = load_x505a_config(Path("config/x505a.json"))
+with X505AClient(config) as client:
+    print(client.read_force())
+```
+
 ### Start spindle at a target speed
 
 ```python
@@ -1094,12 +1238,19 @@ print(startup.temperature.sample_rate_hz)
 print(startup.spindle.default_target_rpm)
 ```
 
-## 12. Validation Commands
+## 13. Validation Commands
 
 Compile the public entry points and UI startup loader:
 
 ```powershell
-E:\software\conda\envs\NI\python.exe -B -m py_compile scripts\run_monitor.py scripts\ni_probe.py src\nidata_collector\core\engine.py src\nidata_collector\core\storage.py src\nidata_collector\ui\startup_config.py src\nidata_collector\ui\qt_app.py
+E:\software\conda\envs\NI\python.exe -B -m py_compile scripts\run_monitor.py scripts\ni_probe.py scripts\inspect_npz_xz.py src\nidata_collector\hardware\x505a.py src\nidata_collector\core\engine.py src\nidata_collector\core\storage.py src\nidata_collector\ui\multi_speed_workflow.py src\nidata_collector\ui\startup_config.py src\nidata_collector\ui\qt_app.py
+```
+
+Run the pure workflow and tag-manifest tests without hardware:
+
+```powershell
+$env:PYTHONPATH='src'
+E:\software\conda\envs\NI\python.exe -B -m unittest discover -s tests -v
 ```
 
 Run a Qt initialization smoke test without opening a visible window:
@@ -1117,13 +1268,14 @@ window.close()
 '@ | E:\software\conda\envs\NI\python.exe -B -
 ```
 
-## 13. API Stability Notes
+## 14. API Stability Notes
 
 Stable for application use:
 
 - `nidata_collector.config`
 - `nidata_collector.hardware.ni`
 - `nidata_collector.hardware.damx8013`
+- `nidata_collector.hardware.x505a`
 - `nidata_collector.hardware.spindle`
 - `AcquisitionController`
 - `RunStorage` and `SegmentWriter` for custom storage tools

@@ -6,6 +6,12 @@ from pathlib import Path
 from typing import Any
 
 from ..config import SensorMetadata
+from .multi_speed_workflow import (
+    InitialRampConfig,
+    MultiSpeedWorkflowConfig,
+    ThermalStageConfig,
+    validate_multi_speed_workflow_config,
+)
 from .standard_workflow import StandardWorkflowConfig
 
 
@@ -25,9 +31,9 @@ class VibrationStartupConfig:
     excitation_current_a: float = 0.004
     settle_seconds: float = 5.0
     coupling: str = "AC"
-    plot_window_s: float = 10.0
-    plot_min_g: float = -0.1
-    plot_max_g: float = 0.1
+    plot_window_s: float = 0.25
+    plot_min_g: float = -0.5
+    plot_max_g: float = 0.5
 
     @property
     def segment_seconds(self) -> float:
@@ -73,6 +79,20 @@ class SpindleStartupConfig:
 
 
 @dataclass(frozen=True)
+class ForceStartupConfig:
+    config_path: str = "config/x505a.json"
+    sample_rate_hz: float = 10.0
+    segment_samples: int = 100
+    plot_window_s: float = 60.0
+    plot_min: float = 0.0
+    plot_max: float = 10.0
+
+    @property
+    def segment_seconds(self) -> float:
+        return self.segment_samples / self.sample_rate_hz
+
+
+@dataclass(frozen=True)
 class RecordStartupConfig:
     spindle_id_placeholder: str = "SP01"
     sample_label_placeholder: str = "normal_baseline"
@@ -90,7 +110,9 @@ class StartupConfig:
     vibration: VibrationStartupConfig = field(default_factory=VibrationStartupConfig)
     temperature: TemperatureStartupConfig = field(default_factory=TemperatureStartupConfig)
     spindle: SpindleStartupConfig = field(default_factory=SpindleStartupConfig)
+    force: ForceStartupConfig = field(default_factory=ForceStartupConfig)
     standard_flow: StandardWorkflowConfig = field(default_factory=StandardWorkflowConfig)
+    multi_speed_flow: MultiSpeedWorkflowConfig = field(default_factory=MultiSpeedWorkflowConfig)
     record: RecordStartupConfig = field(default_factory=RecordStartupConfig)
     channel_metadata: dict[str, SensorMetadata] = field(default_factory=dict)
     channel_selection: dict[str, ChannelSelectionStartupConfig] = field(default_factory=dict)
@@ -115,7 +137,10 @@ def load_startup_config(path: Path) -> StartupConfig:
     rtd = _mapping(temperature, "rtd")
     ntc = _mapping(temperature, "ntc")
     spindle = _mapping(raw, "spindle")
+    force = _mapping(raw, "force")
     standard_flow = _mapping(raw, "standard_flow")
+    multi_speed_flow = _mapping(standard_flow, "multi_speed_thermal")
+    multi_speed_initial_ramp = _mapping(multi_speed_flow, "initial_ramp")
     record = _mapping(raw, "record")
     channel_metadata = _channel_metadata(raw.get("channel_metadata", {}))
     channel_selection = _channel_selection(raw.get("channel_selection", {}))
@@ -183,6 +208,26 @@ def load_startup_config(path: Path) -> StartupConfig:
             ),
             plot_window_s=_number(spindle, "plot_window_s", default.spindle.plot_window_s),
         ),
+        force=ForceStartupConfig(
+            config_path=_string(force, "config_path", default.force.config_path),
+            sample_rate_hz=_number(
+                force,
+                "sample_rate_hz",
+                default.force.sample_rate_hz,
+            ),
+            segment_samples=_integer(
+                force,
+                "segment_samples",
+                default.force.segment_samples,
+            ),
+            plot_window_s=_number(
+                force,
+                "plot_window_s",
+                default.force.plot_window_s,
+            ),
+            plot_min=_number(force, "plot_min", default.force.plot_min),
+            plot_max=_number(force, "plot_max", default.force.plot_max),
+        ),
         standard_flow=StandardWorkflowConfig(
             start_rpm=_integer(standard_flow, "start_rpm", default.standard_flow.start_rpm),
             step_rpm=_integer(standard_flow, "step_rpm", default.standard_flow.step_rpm),
@@ -193,6 +238,79 @@ def load_startup_config(path: Path) -> StartupConfig:
                 default.standard_flow.transition_hold_s,
             ),
             max_hold_s=_number(standard_flow, "max_hold_s", default.standard_flow.max_hold_s),
+        ),
+        multi_speed_flow=MultiSpeedWorkflowConfig(
+            stages=_thermal_stages(
+                multi_speed_flow.get("stages"),
+                default.multi_speed_flow.stages,
+            ),
+            temperature_channel=_string(
+                multi_speed_flow,
+                "temperature_channel",
+                default.multi_speed_flow.temperature_channel,
+            ),
+            thermal_window_s=_number(
+                multi_speed_flow,
+                "thermal_window_s",
+                default.multi_speed_flow.thermal_window_s,
+            ),
+            max_abs_slope_deg_c_per_min=_number(
+                multi_speed_flow,
+                "max_abs_slope_deg_c_per_min",
+                default.multi_speed_flow.max_abs_slope_deg_c_per_min,
+            ),
+            capture_duration_s=_number(
+                multi_speed_flow,
+                "capture_duration_s",
+                default.multi_speed_flow.capture_duration_s,
+            ),
+            speed_tolerance_rpm=_number(
+                multi_speed_flow,
+                "speed_tolerance_rpm",
+                default.multi_speed_flow.speed_tolerance_rpm,
+            ),
+            speed_stable_s=_number(
+                multi_speed_flow,
+                "speed_stable_s",
+                default.multi_speed_flow.speed_stable_s,
+            ),
+            speed_feedback_stale_s=_number(
+                multi_speed_flow,
+                "speed_feedback_stale_s",
+                default.multi_speed_flow.speed_feedback_stale_s,
+            ),
+            speed_reach_timeout_s=_number(
+                multi_speed_flow,
+                "speed_reach_timeout_s",
+                default.multi_speed_flow.speed_reach_timeout_s,
+            ),
+            speed_command_max_retries=_integer(
+                multi_speed_flow,
+                "speed_command_max_retries",
+                default.multi_speed_flow.speed_command_max_retries,
+            ),
+            temperature_stale_s=_number(
+                multi_speed_flow,
+                "temperature_stale_s",
+                default.multi_speed_flow.temperature_stale_s,
+            ),
+            initial_ramp=InitialRampConfig(
+                start_rpm=_integer(
+                    multi_speed_initial_ramp,
+                    "start_rpm",
+                    default.multi_speed_flow.initial_ramp.start_rpm,
+                ),
+                step_rpm=_integer(
+                    multi_speed_initial_ramp,
+                    "step_rpm",
+                    default.multi_speed_flow.initial_ramp.step_rpm,
+                ),
+                hold_s=_number(
+                    multi_speed_initial_ramp,
+                    "hold_s",
+                    default.multi_speed_flow.initial_ramp.hold_s,
+                ),
+            ),
         ),
         record=RecordStartupConfig(
             spindle_id_placeholder=_string(
@@ -308,6 +426,17 @@ def validate_startup_config(config: StartupConfig) -> None:
     if config.spindle.plot_window_s <= 0:
         raise ValueError("spindle.plot_window_s must be positive.")
 
+    if not config.force.config_path.strip():
+        raise ValueError("force.config_path must not be empty.")
+    if config.force.sample_rate_hz <= 0:
+        raise ValueError("force.sample_rate_hz must be positive.")
+    if config.force.segment_samples <= 0:
+        raise ValueError("force.segment_samples must be positive.")
+    if config.force.plot_window_s <= 0:
+        raise ValueError("force.plot_window_s must be positive.")
+    if config.force.plot_min >= config.force.plot_max:
+        raise ValueError("force.plot_min must be smaller than force.plot_max.")
+
     if config.standard_flow.start_rpm <= 0:
         raise ValueError("standard_flow.start_rpm must be positive.")
     if config.standard_flow.step_rpm <= 0:
@@ -318,6 +447,12 @@ def validate_startup_config(config: StartupConfig) -> None:
         raise ValueError("standard_flow.transition_hold_s must be positive.")
     if config.standard_flow.max_hold_s <= 0:
         raise ValueError("standard_flow.max_hold_s must be positive.")
+
+    validate_multi_speed_workflow_config(
+        config.multi_speed_flow,
+        max_allowed_rpm=2_147_483_647,
+        require_temperature_channel=False,
+    )
 
 
 def _mapping(raw: dict[str, Any], key: str) -> dict[str, Any]:
@@ -345,6 +480,29 @@ def _channel_metadata(raw: Any) -> dict[str, SensorMetadata]:
         )
         metadata_by_channel[channel_name] = metadata
     return metadata_by_channel
+
+
+def _thermal_stages(
+    raw: Any,
+    default: tuple[ThermalStageConfig, ...],
+) -> tuple[ThermalStageConfig, ...]:
+    if raw is None:
+        return default
+    if not isinstance(raw, list):
+        raise ValueError("standard_flow.multi_speed_thermal.stages must be a list.")
+    stages = []
+    for index, value in enumerate(raw, start=1):
+        if not isinstance(value, dict):
+            raise ValueError(
+                f"standard_flow.multi_speed_thermal.stages[{index}] must be an object."
+            )
+        stages.append(
+            ThermalStageConfig(
+                target_rpm=_integer(value, "target_rpm", 0),
+                min_warmup_s=_number(value, "min_warmup_s", 0.0),
+            )
+        )
+    return tuple(stages)
 
 
 def _channel_selection(raw: Any) -> dict[str, ChannelSelectionStartupConfig]:

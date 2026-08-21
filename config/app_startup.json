@@ -12,9 +12,9 @@
     "excitation_current_a": 0.004,
     "settle_seconds": 10.0,
     "coupling": "AC",
-    "plot_window_s": 10.0,
-    "plot_min_g": -0.2,
-    "plot_max_g": 0.2
+    "plot_window_s": 0.25,
+    "plot_min_g": -0.5,
+    "plot_max_g": 0.5
   },
   "temperature": {
     "sample_rate_hz": 10.0,
@@ -40,18 +40,158 @@
     "default_target_rpm": 500,
     "plot_window_s": 10.0
   },
+  "force": {
+    "config_path": "config/x505a.json",
+    "sample_rate_hz": 10.0,
+    "segment_samples": 100,
+    "plot_window_s": 60.0,
+    "plot_min": 0.0,
+    "plot_max": 10.0
+  },
   "standard_flow": {
     "start_rpm": 500,
     "step_rpm": 500,
     "max_rpm": 6000,
     "transition_hold_s": 10.0,
-    "max_hold_s": 480.0
+    "max_hold_s": 480.0,
+    "multi_speed_thermal": {
+      "stages": [
+        {
+          "target_rpm": 3000,
+          "min_warmup_s": 360.0
+        },
+        {
+          "target_rpm": 3500,
+          "min_warmup_s": 120.0
+        },
+        {
+          "target_rpm": 4000,
+          "min_warmup_s": 120.0
+        },
+        {
+          "target_rpm": 4500,
+          "min_warmup_s": 120.0
+        },
+        {
+          "target_rpm": 5000,
+          "min_warmup_s": 120.0
+        },
+        {
+          "target_rpm": 5500,
+          "min_warmup_s": 120.0
+        },
+        {
+          "target_rpm": 6000,
+          "min_warmup_s": 120.0
+        },
+        {
+          "target_rpm": 6500,
+          "min_warmup_s": 120.0
+        },
+        {
+          "target_rpm": 7000,
+          "min_warmup_s": 120.0
+        },
+        {
+          "target_rpm": 7500,
+          "min_warmup_s": 120.0
+        },
+        {
+          "target_rpm": 8000,
+          "min_warmup_s": 120.0
+        },
+        {
+          "target_rpm": 8500,
+          "min_warmup_s": 120.0
+        },
+        {
+          "target_rpm": 9000,
+          "min_warmup_s": 120.0
+        }
+      ],
+      "initial_ramp": {
+        "start_rpm": 500,
+        "step_rpm": 500,
+        "hold_s": 5.0
+      },
+      "temperature_channel": "COM9/ntc1",
+      "thermal_window_s": 60.0,
+      "max_abs_slope_deg_c_per_min": 0.15,
+      "capture_duration_s": 60.0,
+      "speed_tolerance_rpm": 50.0,
+      "speed_stable_s": 5.0,
+      "speed_feedback_stale_s": 5.0,
+      "speed_reach_timeout_s": 20.0,
+      "speed_command_max_retries": 2,
+      "temperature_stale_s": 5.0
+    }
   },
   "record": {
     "spindle_id_placeholder": "SP01",
     "sample_label_placeholder": "normal_baseline"
   },
-  "channel_selection": {},
+  "channel_selection": {
+    "COM9/ntc1": {
+      "plot": true,
+      "save": true
+    },
+    "COM9/ntc2": {
+      "plot": false,
+      "save": false
+    },
+    "cDAQ9185-254D6AAMod1/ai0": {
+      "plot": true,
+      "save": true
+    },
+    "cDAQ9185-254D6AAMod1/ai1": {
+      "plot": true,
+      "save": true
+    },
+    "cDAQ9185-254D6AAMod1/ai2": {
+      "plot": true,
+      "save": true
+    },
+    "cDAQ9185-254D6AAMod1/ai3": {
+      "plot": false,
+      "save": false
+    },
+    "cDAQ9185-254D6AAMod2/ai0": {
+      "plot": false,
+      "save": false
+    },
+    "cDAQ9185-254D6AAMod2/ai1": {
+      "plot": true,
+      "save": true
+    },
+    "cDAQ9185-254D6AAMod2/ai2": {
+      "plot": false,
+      "save": false
+    },
+    "cDAQ9185-254D6AAMod2/ai3": {
+      "plot": false,
+      "save": false
+    },
+    "cDAQ9185-254D6AAMod2/ai4": {
+      "plot": false,
+      "save": false
+    },
+    "cDAQ9185-254D6AAMod2/ai5": {
+      "plot": false,
+      "save": false
+    },
+    "cDAQ9185-254D6AAMod2/ai6": {
+      "plot": false,
+      "save": false
+    },
+    "cDAQ9185-254D6AAMod2/ai7": {
+      "plot": false,
+      "save": false
+    },
+    "x505a/x505a_1/force": {
+      "plot": true,
+      "save": false
+    }
+  },
   "channel_metadata": {
     "COM9/ntc1": {
       "sensor_id": "NTC1",

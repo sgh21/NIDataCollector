@@ -22,6 +22,7 @@ class SpindleSerialConfig:
     device_id: int = 1
     timeout: float = 0.35
     write_timeout: float = 0.5
+    inter_frame_interval_s: float = 0.02
 
 
 @dataclass(frozen=True)
@@ -140,6 +141,11 @@ def load_spindle_config(path: Path) -> SpindleConfig:
             device_id=int_value(serial, "device_id", default.serial.device_id),
             timeout=float_value(serial, "timeout", default.serial.timeout),
             write_timeout=float_value(serial, "write_timeout", default.serial.write_timeout),
+            inter_frame_interval_s=float_value(
+                serial,
+                "inter_frame_interval_s",
+                default.serial.inter_frame_interval_s,
+            ),
         ),
         control=SpindleControlConfig(
             speed_setpoint_address=parse_int(control.get("speed_setpoint_address", "0x0008")),
@@ -183,6 +189,8 @@ def validate_spindle_config(config: SpindleConfig) -> None:
         raise ValueError("Spindle timeout must be positive.")
     if config.serial.write_timeout <= 0:
         raise ValueError("Spindle write_timeout must be positive.")
+    if config.serial.inter_frame_interval_s < 0:
+        raise ValueError("Spindle inter_frame_interval_s must be non-negative.")
     if config.safety.min_run_rpm < 0:
         raise ValueError("Spindle min_run_rpm must be non-negative.")
     if config.safety.max_rpm <= config.safety.min_run_rpm:
@@ -263,6 +271,7 @@ class SpindleSerialProtocol:
     def __init__(self, config: SpindleSerialConfig) -> None:
         self.config = config
         self._serial: Any | None = None
+        self._last_frame_written_at_monotonic: float | None = None
 
     @property
     def is_open(self) -> bool:
@@ -287,6 +296,7 @@ class SpindleSerialProtocol:
     def close(self) -> None:
         if self._serial:
             self._serial.close()
+        self._last_frame_written_at_monotonic = None
 
     def clear(self) -> None:
         if self._serial and self._serial.is_open:
@@ -297,16 +307,14 @@ class SpindleSerialProtocol:
         self.open()
         if self._serial is None:
             raise RuntimeError("Spindle serial port is not open.")
-        self._serial.write(build_write_frame(address, value, opcode, self.config.device_id))
-        self._serial.flush()
+        self._write_frame(build_write_frame(address, value, opcode, self.config.device_id))
 
     def read_value(self, address: int, expected_response_id: int | None) -> int:
         self.open()
         if self._serial is None:
             raise RuntimeError("Spindle serial port is not open.")
         self.clear()
-        self._serial.write(build_read_frame(address, self.config.device_id))
-        self._serial.flush()
+        self._write_frame(build_read_frame(address, self.config.device_id))
 
         deadline = time.monotonic() + self.config.timeout
         while time.monotonic() < deadline:
@@ -320,6 +328,22 @@ class SpindleSerialProtocol:
             if expected_response_id is None or response.response_id == expected_response_id:
                 return response.value
         raise SpindleProtocolError(f"read timeout for address 0x{address:04X}")
+
+    def _write_frame(self, frame: bytes) -> None:
+        if self._serial is None:
+            raise RuntimeError("Spindle serial port is not open.")
+        if self._last_frame_written_at_monotonic is not None:
+            elapsed = time.monotonic() - self._last_frame_written_at_monotonic
+            remaining = self.config.inter_frame_interval_s - elapsed
+            if remaining > 0:
+                time.sleep(remaining)
+        written = self._serial.write(frame)
+        if written != len(frame):
+            raise SpindleProtocolError(
+                f"incomplete serial write: wrote {written} of {len(frame)} bytes"
+            )
+        self._serial.flush()
+        self._last_frame_written_at_monotonic = time.monotonic()
 
     def _read_one_frame(self, deadline: float) -> bytes | None:
         if self._serial is None:
@@ -374,11 +398,12 @@ class SpindleDevice:
             if prepare:
                 self._prepare_control_mode()
             if rpm_int > 0:
-                self.protocol.write_value(
-                    control.run_enable_address,
-                    control.run_enable_value,
-                    control.run_enable_opcode,
-                )
+                if prepare or self._target_rpm <= 0:
+                    self.protocol.write_value(
+                        control.run_enable_address,
+                        control.run_enable_value,
+                        control.run_enable_opcode,
+                    )
                 self.protocol.write_value(
                     control.speed_setpoint_address,
                     rpm_int,
@@ -470,21 +495,32 @@ class SpindleTelemetryRecorder:
         reading: SpindleReading,
         target_rpm: int,
         keepalive_enabled: bool,
-    ) -> None:
+    ) -> dict[str, Any]:
         time_s = timestamp_monotonic - self._start_monotonic
+        row = {
+            "sample_index": self._sample_index,
+            "time_s": time_s,
+            "target_rpm": target_rpm,
+            "actual_speed_rpm": reading.speed_rpm,
+            "current_a": reading.current_a,
+            "speed_ok": reading.speed_ok,
+            "current_ok": reading.current_ok,
+            "keepalive_enabled": keepalive_enabled,
+        }
         self._writer.writerow(
             [
-                self._sample_index,
-                time_s,
-                target_rpm,
-                reading.speed_rpm,
-                reading.current_a,
-                reading.speed_ok,
-                reading.current_ok,
-                keepalive_enabled,
+                row["sample_index"],
+                row["time_s"],
+                row["target_rpm"],
+                row["actual_speed_rpm"],
+                row["current_a"],
+                row["speed_ok"],
+                row["current_ok"],
+                row["keepalive_enabled"],
             ]
         )
         self._sample_index += 1
+        return row
 
     def close(self) -> None:
         self._handle.flush()

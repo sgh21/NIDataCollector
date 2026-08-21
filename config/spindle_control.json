@@ -1,10 +1,11 @@
 {
   "serial": {
-    "port": "COM11",
+    "port": "COM12",
     "baudrate": 19200,
     "device_id": 1,
     "timeout": 0.35,
-    "write_timeout": 0.5
+    "write_timeout": 0.5,
+    "inter_frame_interval_s": 0.02
   },
   "control": {
     "speed_setpoint_address": "0x8",
